@@ -41,6 +41,9 @@ const uint32_t kHeads = 32, kKvHeads = 8, kHead = 128, kCode = 1024, kRank = 512
 const float kVerifyMs[17] = {0, 56, 59, 59, 62, 68, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 100};
 const float kVerifyGemvMs[9] = {0, 56, 60, 59, 61, 68, 148, 197, 235};
 const float kDraftMs[17] = {0, 0, 7.8f, 9.0f, 9.2f, 9.9f, 11.7f, 12.2f, 12.7f, 12.9f, 13.2f, 13.5f, 13.7f, 14.0f, 14.3f, 14.6f, 14.9f};
+// Block size while recent acceptance is below kSmallBelow drafts per round.
+const uint32_t kSmallBlock = 5;
+const float kSmallBelow = 2.0f;
 // Greedy acceptance of a draft whose earlier drafts were accepted, by draft confidence (851 rounds over 10 prompts, block 16).
 const float kConfEdge[8] = {0.99f, 0.95f, 0.9f, 0.8f, 0.7f, 0.5f, 0.3f, 0.0f};
 const float kConfAccept[8] = {0.985f, 0.935f, 0.856f, 0.779f, 0.684f, 0.572f, 0.43f, 0.43f};
@@ -375,6 +378,7 @@ int32_t DspineGpu::first(int32_t last, Sampler *s) {
     if (s) rng.seed(s->params.seed ^ 0x9e3779b97f4a7c15ull);
     anchor = s ? s->speculate(t.forward_batch(&last, 1), (size_t)t.cfg.vocab, {last}).back() : t.verify(&last, 1)[0];
     pending = 1;
+    recent = 16.0f;
     return anchor;
 }
 
@@ -398,8 +402,9 @@ void DspineGpu::restore(const std::vector<uint8_t> &s, uint32_t n) {
     ctx_len = n;
 }
 
-const std::vector<int32_t> &DspineGpu::step(uint32_t T, Sampler *s) {
-    if (T < 2 || T > max_block || T > t.max_batch()) MINF_FAIL("dspine: block %u outside 2..%u", T, std::min(max_block, t.max_batch()));
+const std::vector<int32_t> &DspineGpu::step(uint32_t max_T, Sampler *s) {
+    if (max_T < 2 || max_T > max_block || max_T > t.max_batch()) MINF_FAIL("dspine: block %u outside 2..%u", max_T, std::min(max_block, t.max_batch()));
+    const uint32_t T = recent < kSmallBelow ? std::min(max_T, kSmallBlock) : max_T;
     t.gpu.begin();
     t.encode_rollback(pending - 1);
     encode_append(pending);
@@ -422,6 +427,8 @@ const std::vector<int32_t> &DspineGpu::step(uint32_t T, Sampler *s) {
     const uint32_t a = (uint32_t)emitted.size() - 1;
     pending = a + 1;
     anchor = emitted.back();
+    // A small block accepted in full counts as a long run, so the next round drafts the full block.
+    recent = 0.7f * recent + 0.3f * (a + 1 == T && T < max_T ? 16.0f : (float)a);
     rounds++;
     accepted += a;
     verified += nb - 1;

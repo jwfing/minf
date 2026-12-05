@@ -164,7 +164,7 @@ Result: 44.7 tok/s on the regression code prompt (2.43× the fastest non-specula
 
 ## DSpine block drafts
 
-[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts B − 1 tokens per round (B from 2 to 16, default 16) and verifies the prefix that the cost model picks (see Adaptive verify length). It works with greedy decoding and with sampling. `minf serve --dspine <dir>` uses it for every request to a Qwen model whose `lm_head` matches the draft; that model then does not use MTP.
+[DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts up to B − 1 tokens per round (B from 2 to 16, default 16; see Adaptive block size) and verifies the prefix that the cost model picks (see Adaptive verify length). It works with greedy decoding and with sampling. `minf serve --dspine <dir>` uses it for every request to a Qwen model whose `lm_head` matches the draft; that model then does not use MTP.
 
 Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
@@ -191,21 +191,43 @@ Greedy decoding without penalties picks the main model's tokens on the GPU. Samp
 
 ### Adaptive verify length
 
-The draft always proposes B − 1 tokens; drafting fewer saves little (7.8 ms for B = 2, 14.9 ms for B = 16) and hides how far the draft is confident. `lse_partial` gives each row's log-sum-exp, so each draft token has a confidence c (its probability under the draft logits). Measured acceptance by confidence (851 rounds over 10 prompts, B = 16, counting only positions whose earlier drafts were all accepted):
+Drafting fewer tokens saves little (7.8 ms for B = 2, 14.9 ms for B = 16), so the block stays long while drafts are accepted and the verify length decides how many to check. `lse_partial` gives each row's log-sum-exp, so each draft token has a confidence c (its probability under the draft logits). Measured acceptance by confidence (851 rounds over 10 prompts, B = 16, counting only positions whose earlier drafts were all accepted):
 
 | c | ≥ 0.99 | 0.95–0.99 | 0.90–0.95 | 0.80–0.90 | 0.70–0.80 | 0.50–0.70 | < 0.50 |
 |---|---|---|---|---|---|---|---|
 | Acceptance | 0.985 | 0.935 | 0.856 | 0.779 | 0.684 | 0.572 | 0.43 |
 
-With P_i the product of the first i acceptances, `verify_len` verifies the n = r + 1 tokens that maximize `(1 + P_1 + … + P_r) / (D(B) + T_v(n) + L × (0.3 + 0.04 n))`, where D is the draft cost table, T_v the batched verify table above and L the context in thousands of tokens. An offline replay of the 851 rounds compared policies (mean tok/s over the 10 prompts): fixed B = 5: 40.6, fixed B = 16: 39.3, B = 16 with this verify length: 46.9, and switching between B = 5 and 16 on recent verify lengths: 47.5 at best, which was not worth the extra state.
+With P_i the product of the first i acceptances, `verify_len` verifies the n = r + 1 tokens that maximize `(1 + P_1 + … + P_r) / (D(B) + T_v(n) + L × (0.3 + 0.04 n))`, where D is the draft cost table, T_v the batched verify table above and L the context in thousands of tokens. An offline replay of the 851 rounds compared policies (mean tok/s over the 10 prompts): fixed B = 5: 40.6, fixed B = 16: 39.3, B = 16 with this verify length: 46.9.
 
 Sampling uses the same table. Under sampling the measured acceptance is lower below c = 0.95 (0.77 at 0.90–0.95, 0.28 below 0.30, 4350 drafts), but a table fitted to those numbers verifies shorter prefixes and was not faster: over two seeds and two sampling settings the means were within run-to-run noise (±3 tok/s).
+
+### Adaptive block size
+
+On text where few drafts are accepted (Chinese, stories), most of a 16-token block is wasted draft work. `step` keeps `recent`, a decayed mean of drafts accepted per round (weight 0.3 for the latest round, 16 at the start of each generation). While `recent` is below 2 the block is 5 (4 drafts, 9.9 ms instead of 14.9 ms); a block of 5 accepted in full counts as 16, so the next round drafts the full block again. The threshold and decay were chosen by replaying the 851 calibration rounds (B = 5 thresholds 1.5–3 and decays 0.5–0.85 all gave 47.0–47.3 vs 46.9 for B = 16 only).
+
+Decode tok/s, `--no-think -n 512 --spec 16`, best of 2 runs, before and after (sampled: `--temp 0.7 --top-p 0.8 --presence 1.5 --seed 1`):
+
+| Prompt | Greedy, B = 16 | Greedy, adaptive | Sampled, B = 16 | Sampled, adaptive |
+|---|---|---|---|---|
+| Short question about hash maps | 38.6 | 40.6 | 36.2 | 37.4 |
+| Document summary | 61.5 | 61.4 | 72.4 | 72.1 |
+| Python ISO 8601 parser with tests | 73.2 | 72.5 | 60.8 | 62.6 |
+| Refrigerator for a ten-year-old | 32.8 | 34.0 | 30.4 | 31.5 |
+| Shanghai history (Chinese) | 25.0 | 27.1 | 23.2 | 25.1 |
+| Average speed, step by step | 68.1 | 67.6 | 60.3 | 60.4 |
+| Bash: 10 largest files | 50.2 | 51.0 | 70.3 | 69.4 |
+| Lighthouse short story | 28.4 | 30.1 | 23.4 | 26.5 |
+| English to French sentence | 34.7 | 34.9 | 34.6 | 34.7 |
+| C++ thread-safe LRU cache | 38.7 | 39.4 | 46.9 | 51.1 |
+| Mean | 45.1 | **45.8** | 45.8 | **47.1** |
+
+The low-acceptance prompts gain 4–13%; the others stay within run-to-run noise. On the Chinese prompt MTP is still faster, because its drafts are accepted more often, not because DSpine drafts cost more.
 
 ### Performance
 
 `tests/check_dspine.py` checks that the output is identical to non-speculative greedy output for block sizes 2, 5, 8 and 16, including a 9937-token prompt that exceeds the draft window. Tokens per round match the MLX reference implementation (`dspine_mlx` with a 4-bit draft): 6.56 vs 6.71 (long prompt, B = 16), 10.20 vs 10.2 (code, B = 16), 4.64 vs 4.64 (code, B = 5).
 
-Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DSpine with the default B = 16 and adaptive verify length):
+Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DSpine with a fixed B = 16 or B = 5 and adaptive verify length, before the adaptive block size):
 
 | Prompt | MTP | DSpine | DSpine, B = 5 |
 |---|---|---|---|
@@ -223,7 +245,7 @@ Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DS
 
 DSpine is 22% faster than MTP on average and up to 1.67× on code. On free prose and Chinese its drafts are accepted less often (about 2 tokens per round on the Chinese prompt) and MTP is faster.
 
-Sampled decode tok/s, `--no-think -n 256 --seed 1`, A = `--temp 0.7 --top-p 0.8 --presence 1.5` (the non-thinking defaults), B = `--temp 1.0 --top-p 0.95 --presence 0`. Each run samples a different text, so single prompts vary by several tok/s:
+Sampled decode tok/s before the adaptive block size, `--no-think -n 256 --seed 1`, A = `--temp 0.7 --top-p 0.8 --presence 1.5` (the non-thinking defaults), B = `--temp 1.0 --top-p 0.95 --presence 0`. Each run samples a different text, so single prompts vary by several tok/s:
 
 | Prompt | MTP, A | DSpine, A | MTP, B | DSpine, B |
 |---|---|---|---|---|

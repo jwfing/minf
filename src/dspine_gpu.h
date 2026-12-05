@@ -31,14 +31,15 @@ struct DspineGpu {
     void prefill(const int32_t *toks, uint32_t n);
     // Forwards the last prompt token and returns the first generated token: GPU argmax when s is null, else sampled by s.
     int32_t first(int32_t last, Sampler *s);
-    // One round: drafts a block of T tokens (the anchor plus T - 1 drafts), verifies the prefix chosen by verify_len, returns the emitted tokens.
-    const std::vector<int32_t> &step(uint32_t T, Sampler *s);
+    // One round: drafts a block of up to max_T tokens (the anchor plus drafts; 5 while recent acceptance is low), verifies the prefix chosen by verify_len, returns the emitted tokens.
+    const std::vector<int32_t> &step(uint32_t max_T, Sampler *s);
     void snapshot(uint32_t n, std::vector<uint8_t> &out) const;
     void restore(const std::vector<uint8_t> &s, uint32_t n);
 
   private:
     int32_t anchor = -1;
     uint32_t pending = 0;
+    float recent = 16.0f;  // decayed accepted drafts per round; picks the block size
     std::vector<int32_t> emitted;
     std::vector<float> norm_w, gate_b, conf;
     std::vector<std::vector<Candidate>> q;

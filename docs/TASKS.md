@@ -159,6 +159,7 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T15.2 `DspineGpu` greedy drafts in `minf run --dspine`: mtw conversion with refinement tables, hidden-state capture from layers 1/16/31/46/61, 4-bit draft forward, code bridge, CPU refinement tail (code prompt 52.7 → 89.7 tok/s at block 16).
 - [x] T15.3 DSpine verify length from calibrated draft confidence and cost tables, block 16 by default (10-prompt mean 38.4 tok/s with MTP → 46.8).
 - [x] T15.4 DSpine sampled drafts (draft distribution over the 16 refined candidates, CPU acceptance) and `minf serve --dspine` with draft state in the prompt cache (sampled 10-prompt mean, two seeds and two settings: MTP 39.4 tok/s → DSpine 43.5).
+- [x] T15.5 DSpine adaptive block size: 5 while recent acceptance is below 2 drafts per round, else the full block (greedy 10-prompt mean 45.1 → 45.8 tok/s, sampled 45.8 → 47.1; Chinese 25.0 → 27.1).
 
 ## Later
 
