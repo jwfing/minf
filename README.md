@@ -180,7 +180,7 @@ build/minf run \
   --spec 7
 ```
 
-The [DSpine](https://github.com/Tencent/DSpine) block draft is faster than MTP on average: 22% for greedy decoding (up to 1.67× on code) and about 10% with sampling (see the [Qwen model guide](docs/qwen.md#dspine-block-drafts)). Convert it against the Qwen mtw directory, then pass it to `minf run` or `minf serve` with `--dspine`:
+The [DSpine](https://github.com/Tencent/DSpine) block draft is optional; MTP stays the default. On short prompts DSpine is faster than MTP (22% for greedy decoding, up to 1.67× on code, about 10% with sampling), but in the AIPerf serving benchmark above it decodes 8–9% slower at every input length (see the [Qwen model guide](docs/qwen.md#when-to-use-dspine)). Convert it against the Qwen mtw directory, then pass it to `minf run` or `minf serve` with `--dspine`:
 
 ```sh
 .venv/bin/hf download tencent/Qwen3.8-27B-DSpine-b16 \

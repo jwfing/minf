@@ -54,6 +54,8 @@ Both engines use MTP speculative sampling.
 | 32768 × 1024 | mINF | **86.89 ± 0.13** | **378 ± 1** | 31.3 ± 2.1 | **119.7 ± 2.2** |
 | 32768 × 1024 | ollama | 95.56 ± 0.19 | 343 ± 1 | **34.4 ± 2.1** | 124.2 ± 0.7 |
 
+mINF with `--dspine` (2026-12-05, same cells and trials) decodes 34.4 / 31.9 / 31.6 / 28.5 tok/s, 8–9% slower than with MTP; see [qwen.md](../docs/qwen.md#when-to-use-dspine).
+
 Server input tokens: mINF 1075 / 4147 / 16436 / 32819, ollama 1033 / 4105 / 16394 / 32777 (its template is shorter). mINF reached every output length. ollama stopped early in some 32768 × 1024 requests (992 ± 35 output tokens).
 
 ### Inkling 2 Mini

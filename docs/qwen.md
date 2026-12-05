@@ -166,6 +166,19 @@ Result: 44.7 tok/s on the regression code prompt (2.43× the fastest non-specula
 
 [DSpine](https://github.com/Tencent/DSpine) (`tencent/Qwen3.8-27B-DSpine-b16`) is a 5-layer draft model that proposes a whole block of tokens in one forward pass. `minf run --dspine <dir> --spec B` drafts up to B − 1 tokens per round (B from 2 to 16, default 16; see Adaptive block size) and verifies the prefix that the cost model picks (see Adaptive verify length). It works with greedy decoding and with sampling. `minf serve --dspine <dir>` uses it for every request to a Qwen model whose `lm_head` matches the draft; that model then does not use MTP.
 
+### When to use DSpine
+
+DSpine is optional and MTP stays the default. It is faster on short prompts whose output is predictable: code, step-by-step math and document summaries (see Performance). It is slower on Chinese, free prose and the AIPerf serving benchmark. AIPerf, same setup as [bench/aiperf.md](../bench/aiperf.md) (coding corpus, temperature 1.0, top_p 0.95, top_k 20, 3 trials × 3 requests), decode tok/s:
+
+| Input × output tokens | MTP | DSpine |
+|---|---|---|
+| 1024 × 256 | **37.3 ± 4.4** | 34.4 ± 6.4 |
+| 4096 × 512 | **34.7 ± 1.3** | 31.9 ± 1.4 |
+| 16384 × 1024 | **34.0 ± 0.8** | 31.6 ± 1.6 |
+| 32768 × 1024 | **31.4 ± 2.3** | 28.5 ± 2.1 |
+
+Time to first token is the same for both. The cause was not measured. At 1024 input tokens the whole context fits in the draft's 8192-token window, so the window is not the only reason; the corpus mixes code fragments, shell output, JSON and tracebacks that the draft predicts poorly, as with the Chinese prompt.
+
 Source: `src/dspine_gpu.cpp`, kernels in `src/kernels/dspine.metal`.
 
 ### Conversion
@@ -243,7 +256,7 @@ Decode tok/s, `--temp 0 --presence 0 --no-think -n 256` (MTP with `--spec 7`, DS
 | C++ thread-safe LRU cache | 34.3 | **38.8** | 38.3 |
 | Mean | 38.4 | **46.8** | 42.4 |
 
-DSpine is 22% faster than MTP on average and up to 1.67× on code. On free prose and Chinese its drafts are accepted less often (about 2 tokens per round on the Chinese prompt) and MTP is faster.
+On these short prompts DSpine is 22% faster than MTP on average and up to 1.67× on code. On free prose and Chinese its drafts are accepted less often (about 2 tokens per round on the Chinese prompt) and MTP is faster.
 
 Sampled decode tok/s before the adaptive block size, `--no-think -n 256 --seed 1`, A = `--temp 0.7 --top-p 0.8 --presence 1.5` (the non-thinking defaults), B = `--temp 1.0 --top-p 0.95 --presence 0`. Each run samples a different text, so single prompts vary by several tok/s:
 
@@ -262,7 +275,7 @@ Sampled decode tok/s before the adaptive block size, `--no-think -n 256 --seed 1
 | Mean, seed 1 | 38.9 | **45.8** | 39.9 | **41.5** |
 | Mean, seed 2 | 38.4 | **42.0** | 40.5 | **44.7** |
 
-With sampling DSpine is about 10% faster than MTP on average (14% for A, 7% for B over both seeds); fewer drafts are accepted than with greedy decoding.
+On these prompts with sampling DSpine is about 10% faster than MTP on average (14% for A, 7% for B over both seeds); fewer drafts are accepted than with greedy decoding.
 
 ### Server
 

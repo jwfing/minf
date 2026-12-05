@@ -7,7 +7,7 @@ minf serve --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mt
 - The server listens on 127.0.0.1 only. The default port is 8080 and the default context is 32768 tokens.
 - `--cache-gb` is the memory budget of the prompt cache (default 8 GB; 0 turns it off).
 - `--dspark` loads the DSpark draft (Inkling's MTP head as a Q8_0 GGUF) with every Inkling model and decodes Inkling speculatively, draft length 2. It is off by default: with sampling at temperature 1 it is slower than plain decoding ([inkling.md](inkling.md#dspark-speculative-decoding)).
-- `--dspine` loads the DSpine block draft (converted with `minf convert`) with every Qwen model whose `lm_head` it was converted against; a model it does not fit logs this and keeps MTP. With the draft loaded, all requests to that model decode with DSpine instead of MTP ([qwen.md](qwen.md#dspine-block-drafts)).
+- `--dspine` loads the DSpine block draft (converted with `minf convert`) with every Qwen model whose `lm_head` it was converted against; a model it does not fit logs this and keeps MTP. With the draft loaded, all requests to that model decode with DSpine instead of MTP. It is off by default: in the AIPerf benchmark it decodes 8–9% slower than MTP ([qwen.md](qwen.md#when-to-use-dspine)).
 - SIGPIPE is ignored; a failed send is treated as a client disconnect.
 - It loads the first model in `--models` at startup.
 - One model is resident at a time. When a request names a different model, the server frees the current one, then loads and warms up the new one.
