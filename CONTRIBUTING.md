@@ -68,16 +68,7 @@ Reruns all mINF benchmarks, writes `bench/regression.md` and `bench/regression.j
 
 ## Code conventions
 
-- C++20 and Objective-C++; kernels in MSL. Objective-C++ files use `-fobjc-arc`; headers expose only C++ types.
-- No third-party runtime dependencies beyond Metal, Foundation, Accelerate and IOKit.
-- Files are at most 1000 lines. Comments are at most one line and only when necessary. No dead code.
-- Expose errors: on failure, print the reason and exit (`MINF_FAIL`). Never swallow errors.
-- Logs go to stderr with the prefix `[minf]`.
-- Models, third-party sources, the venv and temporary files go in `models/`, `third_party/`, `.venv/`, `.tmp/` and are never committed. Read and write only inside the project directory.
-- Sources in `src/`, benchmark tools in `bench/`, tests in `tests/`.
-- Documentation is in English, plain and concise.
-
-See [AGENTS.md](AGENTS.md) for the full component map.
+C++20 and Objective-C++, kernels in MSL; sources in `src/`, benchmark tools in `bench/`, tests in `tests/`. The build runs `tests/check_conventions.py`, which fails on files over 1000 lines, multi-line comments, stderr logs without `[minf]`, fatal errors outside `MINF_FAIL`, Objective-C types in headers, Objective-C++ without ARC, runtime dependencies beyond Metal, Foundation, Accelerate and IOKit, committed models or temporary files, and non-English documentation. Beyond that: no dead code, comments only where necessary, and documentation that is plain and concise. [docs/architecture.md](docs/architecture.md) has the source map.
 
 ## Commits and pull requests
 

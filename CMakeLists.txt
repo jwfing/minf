@@ -12,6 +12,11 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 add_compile_options(-mcpu=apple-m1 -Wall -Wextra -Werror)
 
+# Repository conventions (file length, comments, logging, errors, headers, dependencies) fail the build like warnings do.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_target(conventions ALL COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/check_conventions.py
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} COMMENT "Checking repository conventions" VERBATIM)
+
 add_executable(cpu_bw bench/cpu_bw.c)
 
 add_executable(gpu_info bench/gpu_info.mm)

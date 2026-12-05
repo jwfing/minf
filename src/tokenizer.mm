@@ -1,4 +1,7 @@
 #import <Foundation/Foundation.h>
+#if !__has_feature(objc_arc)
+#error "compile with -fobjc-arc"
+#endif
 
 #include "tokenizer.h"
 

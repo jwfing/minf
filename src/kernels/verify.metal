@@ -96,8 +96,7 @@ kernel void verify_h4(device half *x [[buffer(0)]], device const uint *w [[buffe
     acc.store(mC);
 }
 
-// GEMV over up to 8 tokens in half2 arithmetic: x comes from half_rows (normalized, permuted per 8), weights are dequantized to half2 once
-// and shared by all tokens. Each simdgroup computes RS rows (RS gate + RS up rows for swiglu), 32 weights per lane per step.
+// GEMV over up to 8 tokens in half2: weights dequantized once and shared by all tokens; RS rows per simdgroup (RS gate + RS up for swiglu).
 template <uint NB, uint MODE>
 inline void gemv_h4b(device const half2 *x, device const uint4 *w, device const bfloat2 *sb, device float *y, constant VerifyParams &p, uint tg,
                      uint sg, uint nsg, uint lane) {
