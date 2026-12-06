@@ -414,8 +414,8 @@ double test_deltanet(Gpu &gpu, int steps, bool tiled, uint32_t nb = 1) {
     struct {
         uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
         float eps;
-        uint32_t nb, stride, write_y;
-    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f, nb, (uint32_t)P, 1};
+        uint32_t nb, stride, write_y, sigmoid_gate;
+    } p{(uint32_t)C, Hk, Hv, 10240, 16384, 16432, tiled, 1e-6f, nb, (uint32_t)P, 1, 0};
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     GpuBuf proj = gpu.alloc_buffer((uint64_t)nb * P * 4), cw = gpu.alloc_buffer(C * K * 4), ssm_a = gpu.alloc_buffer(Hv * 4),

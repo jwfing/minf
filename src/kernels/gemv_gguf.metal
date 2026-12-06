@@ -256,6 +256,14 @@ kernel void gemv_gg_norm(blk w [[buffer(0)]], device const float *x [[buffer(1)]
 }
 
 template <typename T>
+kernel void gemv_gg_store(blk w [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
+                          constant GemvParams &p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    gemv_gg<T, kPlain, false>(w, x, nullptr, y, p, tg, sg, nsg, lane);
+}
+
+template <typename T>
 kernel void gemv_gg_add(blk w [[buffer(0)]], device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
                         constant GemvParams &p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],
@@ -288,6 +296,8 @@ kernel void embed_gg(blk w [[buffer(0)]], device float *x [[buffer(1)]], device 
                                                                   constant EmbedParams &, uint);
 
 GG(BF16, "bf16")
+template [[host_name("gemv_bf16")]] kernel void gemv_gg_store<BF16>(blk, device const float *, device float *, constant GemvParams &, uint,
+                                                                   uint, uint, uint);
 GG(Q80, "q8_0")
 GG(Q2K, "q2_k")
 GG(Q4K, "q4_k")

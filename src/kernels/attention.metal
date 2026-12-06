@@ -52,21 +52,23 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const float *
     }
 }
 
+// One threadgroup per block of G query heads that share a kv head, for one context chunk.
+template <uint G>
 kernel void attn_partial(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
                          device const half *vcache [[buffer(2)]], device float *part [[buffer(3)]],
                          constant AttnParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float sm[NSG][QPK], sl[NSG][QPK];
-    threadgroup float so[NSG][QPK][HD];
-    const uint nb = max(p.rows, 1u), b = tg.y % nb, kvh = tg.x, chunk = tg.y / nb, T = p.pos + b + 1;
+    threadgroup float sm[NSG][G], sl[NSG][G];
+    threadgroup float so[NSG][G][HD];
+    const uint nb = max(p.rows, 1u), b = tg.y % nb, h0 = tg.x * G, kvh = h0 / (p.hq / p.hkv), chunk = tg.y / nb, T = p.pos + b + 1;
     q += (ulong)b * p.hq * HD;
     part += (ulong)b * p.hq * p.n_chunks * (HD + 2);
     const uint t0 = chunk * CHUNK, t1 = min(T, t0 + CHUNK);
-    float qv[QPK][8];
-    for (uint j = 0; j < QPK; j++)
-        for (uint d = 0; d < 8; d++) qv[j][d] = q[(kvh * QPK + j) * HD + lane * 8 + d] * p.scale;
-    float m[QPK], l[QPK], o[QPK][8];
-    for (uint j = 0; j < QPK; j++) {
+    float qv[G][8];
+    for (uint j = 0; j < G; j++)
+        for (uint d = 0; d < 8; d++) qv[j][d] = q[(h0 + j) * HD + lane * 8 + d] * p.scale;
+    float m[G], l[G], o[G][8];
+    for (uint j = 0; j < G; j++) {
         m[j] = -INFINITY;
         l[j] = 0;
         for (uint d = 0; d < 8; d++) o[j][d] = 0;
@@ -79,7 +81,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
             k[i][0] = *(device const half4 *)(kcache + base), k[i][1] = *(device const half4 *)(kcache + base + 4);
             v[i][0] = *(device const half4 *)(vcache + base), v[i][1] = *(device const half4 *)(vcache + base + 4);
         }
-        for (uint j = 0; j < QPK; j++) {
+        for (uint j = 0; j < G; j++) {
             float s[TB], mx = m[j];
             for (uint i = 0; i < TB; i++) {
                 const float4 a = float4(k[i][0]), b = float4(k[i][1]);
@@ -101,7 +103,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
             m[j] = mx;
         }
     }
-    for (uint j = 0; j < QPK; j++) {
+    for (uint j = 0; j < G; j++) {
         if (lane == 0) {
             sm[sg][j] = m[j];
             sl[sg][j] = l[j];
@@ -109,7 +111,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
         for (uint d = 0; d < 8; d++) so[sg][j][lane * 8 + d] = o[j][d];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = sg; j < QPK; j += NSG) {
+    for (uint j = sg; j < G; j += NSG) {
         float mm = -INFINITY;
         for (uint s = 0; s < NSG; s++) mm = max(mm, sm[s][j]);
         float ll = 0, acc[8] = {0};
@@ -118,7 +120,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
             ll += sl[s][j] * c;
             for (uint d = 0; d < 8; d++) acc[d] += so[s][j][lane * 8 + d] * c;
         }
-        device float *dst = part + ((ulong)(kvh * QPK + j) * p.n_chunks + chunk) * (HD + 2);
+        device float *dst = part + ((ulong)(h0 + j) * p.n_chunks + chunk) * (HD + 2);
         if (lane == 0) {
             dst[0] = mm;
             dst[1] = ll;
@@ -126,6 +128,10 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
         for (uint d = 0; d < 8; d++) dst[2 + lane * 8 + d] = acc[d];
     }
 }
+
+#define PARTIAL_SIG (device const float *, device const half *, device const half *, device float *, constant AttnParams &, uint2, uint, uint)
+template [[host_name("attn_partial")]] kernel void attn_partial<QPK> PARTIAL_SIG;
+template [[host_name("attn_partial_g4")]] kernel void attn_partial<4> PARTIAL_SIG;
 
 // Split-K decode attention for a batch of tokens: the 6 q heads of a kv head times nb tokens form a matrix (q in grouped layout), cut into BQ-row blocks.
 template <uint BQ>

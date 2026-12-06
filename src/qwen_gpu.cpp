@@ -45,7 +45,7 @@ struct RmsRowsParams {
 struct DeltaNetParams {
     uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
     float eps;
-    uint32_t nb, stride, write_y;
+    uint32_t nb, stride, write_y, sigmoid_gate;
 };
 
 struct AttnParams {
@@ -332,7 +332,7 @@ void QwenGpu::encode_deltanet(Layer &L, uint64_t pa, uint32_t nb, bool write_y) 
     const uint32_t stride = L.proj_in.back().off + L.proj_in.back().rows;
     DeltaNetParams dp{lin_c, (uint32_t)c.lin_k_heads, (uint32_t)c.lin_v_heads, lin_c,
                       lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim),
-                      lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps, nb, stride, write_y};
+                      lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps, nb, stride, write_y, 0};
     const uint32_t in = 1 - L.cur, out = L.cur;
     gpu.dispatch("deltanet_fused", c.lin_v_heads, 1, 4 * c.lin_v_dim,
                  {pa, gpu.addr(*L.conv), L.conv_state[in].addr, L.conv_state[out].addr, gpu.addr(*L.ssm_a), gpu.addr(*L.dt_bias),
@@ -722,7 +722,7 @@ void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t r
         const uint32_t lin_c = (uint32_t)(2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim);
         DeltaNetParams dp{lin_c, (uint32_t)c.lin_k_heads, (uint32_t)c.lin_v_heads, lin_c,
                           lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim),
-                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps, rows, stride, 1};
+                          lin_c + (uint32_t)(c.lin_v_heads * c.lin_v_dim + c.lin_v_heads), tiled, c.eps, rows, stride, 1, 0};
         L.cur ^= 1;
         const uint32_t in = 1 - L.cur, out = L.cur;
         gpu.dispatch("deltanet_fused", c.lin_v_heads, 1, 4 * c.lin_v_dim,

@@ -8,7 +8,7 @@ struct DeltaNetParams {
     uint hk, hv;
     uint z_off, b_off, a_off, tiled;
     float eps;
-    uint nb, stride, write_y;
+    uint nb, stride, write_y, sigmoid_gate;
 };
 
 constant uint PARTS = 4;
@@ -84,7 +84,7 @@ kernel void deltanet_fused(device const float *proj [[buffer(0)]], device const 
         if (part == 0 && p.write_y) {
             float ys = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
             float z = pr[p.z_off + h * D + dv];
-            y[(ulong)b * p.hv * D + h * D + dv] = o * rsqrt(ys / float(D) + p.eps) * gw * (z / (1.0f + exp(-z)));
+            y[(ulong)b * p.hv * D + h * D + dv] = o * rsqrt(ys / float(D) + p.eps) * gw * (p.sigmoid_gate ? 1.0f : z) / (1.0f + exp(-z));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
