@@ -36,7 +36,7 @@ struct Qwen4Gpu {
     std::vector<Layer> layers;
     HyperConn mix;
     QMat embed, lm_head;
-    GpuBuf streams, normed, down, up, mixed, inject, proj, lin_y, q, part, att, y, y2, gate, router, sel, sel_w, moe_h, ffn;
+    GpuBuf streams, down, inv, mixed, proj, lin_y, q, part, att, gate, router, sel, sel_w, moe_h, ffn;
     GpuBuf ple_rows, emb, ple_kv, logits, tokens, seen, top;
     uint32_t pos = 0;
 
@@ -54,8 +54,8 @@ private:
     std::vector<int32_t> greedy_out;
     std::vector<Candidate> top_out;
     void gemv(const char *kernel, const QMat &m, uint64_t in, uint64_t out, uint32_t rows = 0);
-    void encode_hyper(const HyperConn &hc, bool inject);
-    void encode_inject(bool shared);
+    void encode_hyper(const HyperConn &hc);
+    void gemv_inject(const QMat &m, uint64_t in);
     void encode_ple(Layer &L, uint32_t slot);
     void encode_moe(Layer &L);
     void encode_layer(Layer &L, uint32_t slot);

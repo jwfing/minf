@@ -9,7 +9,7 @@
 
 namespace {
 
-const uint32_t kChunk = 256, kTopGroups = 128, kTopMax = 32, kMaxSteps = 256, kHeadsPerGroup = 8;
+const uint32_t kChunk = 256, kTopGroups = 128, kTopMax = 32, kMaxSteps = 128, kHeadsPerGroup = 8;
 
 struct GemvParams {
     uint32_t rows, k;
@@ -17,13 +17,16 @@ struct GemvParams {
 };
 
 struct HcParams {
-    uint32_t h, hc, lowrank;
-    float eps;
-    uint32_t inject, shared;
+    uint32_t h, hc;
 };
 
-struct MoeParams {
-    uint32_t experts, top_k, k, rows;
+struct HcGemvParams {
+    uint32_t rows, k, h, hc, lowrank;
+    float eps;
+};
+
+struct MoeFusedParams {
+    uint32_t experts, top_k, k, rows, shared_k, h, hc, lowrank;
 };
 
 struct PleRowsParams {
@@ -70,7 +73,7 @@ Qwen4Gpu::Qwen4Gpu(const std::string &dir, uint32_t max_ctx_) : cfg(load_qwen4_c
     }
     if (model != "qwen4_moe" || v_heads != "grouped") MINF_FAIL("qwen4 gpu: %s is not a converted qwen4_moe model", dir.c_str());
     if (c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.head_dim != 256 || c.heads != (int)kHeadsPerGroup * c.kv_heads || c.conv_kernel != 4 ||
-        c.lin_v_heads % c.lin_k_heads || c.ngram > 4 || c.ngram_heads() > 32 || c.hidden % 64 || c.moe_ffn % 64 || c.experts > 1024 ||
+        c.lin_v_heads % c.lin_k_heads || c.ngram > 4 || c.ngram_heads() > 32 || c.hidden % 64 || c.moe_ffn % 64 || c.hc > 4 || c.hc_lowrank != 256 || c.top_k > 16 || c.experts > 1024 ||
         max_ctx % kChunk || max_ctx == 0)
         MINF_FAIL("qwen4 gpu: unsupported dimensions (need 128-dim linear heads, 256-dim attention heads, %u q heads per kv head, conv "
                   "kernel 4, max_ctx a multiple of %u)",
@@ -137,18 +140,14 @@ Qwen4Gpu::Qwen4Gpu(const std::string &dir, uint32_t max_ctx_) : cfg(load_qwen4_c
     }
     gpu.map_weights(wf, UINT64_MAX);
     streams = gpu.alloc_buffer((uint64_t)N * 4);
-    normed = gpu.alloc_buffer((uint64_t)N * 4);
     down = gpu.alloc_buffer((uint64_t)(c.hc_lowrank + c.hc) * 4);
-    up = gpu.alloc_buffer((uint64_t)N * 4);
     mixed = gpu.alloc_buffer((uint64_t)H * 4);
-    inject = gpu.alloc_buffer((uint64_t)c.hc * 4);
+    inv = gpu.alloc_buffer(16);
     proj = gpu.alloc_buffer((uint64_t)max_proj * 4);
     lin_y = gpu.alloc_buffer((uint64_t)c.lin_v_heads * c.lin_v_dim * 4);
     q = gpu.alloc_buffer((uint64_t)c.heads * c.head_dim * 4);
     part = gpu.alloc_buffer((uint64_t)c.heads * (max_ctx / kChunk) * (c.head_dim + 2) * 4);
     att = gpu.alloc_buffer((uint64_t)c.heads * c.head_dim * 4);
-    y = gpu.alloc_buffer((uint64_t)H * 4);
-    y2 = gpu.alloc_buffer((uint64_t)H * 4);
     gate = gpu.alloc_buffer(16);
     router = gpu.alloc_buffer((uint64_t)c.experts * 4);
     sel = gpu.alloc_buffer((uint64_t)c.top_k * 4);
@@ -203,25 +202,23 @@ void Qwen4Gpu::gemv(const char *kernel, const QMat &m, uint64_t in, uint64_t out
     gpu.dispatch(kernel, (p.rows + 7) / 8, 1, 64, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out}, &p, sizeof(p));
 }
 
-void Qwen4Gpu::encode_hyper(const HyperConn &hc, bool with_inject) {
+void Qwen4Gpu::encode_hyper(const HyperConn &hc) {
     const Qwen4Config &c = cfg;
-    HcParams hp{(uint32_t)c.hidden, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps, with_inject, 0};
-    gpu.dispatch("hc_norm", c.hc, 1, 1024, {streams.addr, gpu.addr(*hc.norm), normed.addr}, &hp, sizeof(hp));
+    const uint32_t H = (uint32_t)c.hidden;
+    HcGemvParams dp{hc.down.rows, hc.down.k, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps};
+    gpu.dispatch("hc_down", (dp.rows + 7) / 8, 1, 64, {gpu.addr(*hc.down.w), gpu.addr(*hc.down.sb), streams.addr, down.addr, gpu.addr(*hc.norm), inv.addr},
+                 &dp, sizeof(dp));
     gpu.barrier();
-    gemv("gemv_q4", hc.down, normed.addr, down.addr);
-    gpu.barrier();
-    gpu.dispatch("hc_act", (c.hc_lowrank + 255) / 256, 1, 256, {down.addr}, &hp, sizeof(hp));
-    gpu.barrier();
-    gemv("gemv_q4", hc.up, down.addr, up.addr);
-    gpu.barrier();
-    gpu.dispatch("hc_mix", (c.hidden + 255) / 256, 1, 256, {up.addr, normed.addr, down.addr, mixed.addr, inject.addr}, &hp, sizeof(hp));
+    HcGemvParams up{hc.up.rows, hc.up.k, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps};
+    gpu.dispatch("hc_up_mix", H / 8, 1, 256,
+                 {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), down.addr, streams.addr, gpu.addr(*hc.norm), inv.addr, mixed.addr}, &up, sizeof(up));
     gpu.barrier();
 }
 
-void Qwen4Gpu::encode_inject(bool shared) {
+void Qwen4Gpu::gemv_inject(const QMat &m, uint64_t in) {
     const Qwen4Config &c = cfg;
-    HcParams hp{(uint32_t)c.hidden, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps, 1, shared};
-    gpu.dispatch("hc_inject", (c.hidden * c.hc + 255) / 256, 1, 256, {streams.addr, y.addr, inject.addr, y2.addr, gate.addr}, &hp, sizeof(hp));
+    HcGemvParams p{m.rows, m.k, (uint32_t)c.hidden, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps};
+    gpu.dispatch("gemv_q4_inject", (p.rows + 7) / 8, 1, 64, {gpu.addr(*m.w), gpu.addr(*m.sb), in, streams.addr, down.addr}, &p, sizeof(p));
     gpu.barrier();
 }
 
@@ -260,23 +257,22 @@ void Qwen4Gpu::encode_moe(Layer &L) {
     gemv("gemv_q4_swiglu", L.shared_gate_up, mixed.addr, ffn.addr, L.shared_gate_up.rows / 2);
     gemv("gemv_q4", L.shared_gate, mixed.addr, gate.addr);
     gpu.barrier();
-    MoeParams mp{(uint32_t)c.experts, (uint32_t)c.top_k, H, F};
-    gpu.dispatch("q4moe_route", 1, 1, std::max<uint32_t>(32, (mp.experts + 31) / 32 * 32), {router.addr, sel.addr, sel_w.addr}, &mp, sizeof(mp));
-    gemv("gemv_q4", L.shared_down, ffn.addr, y2.addr);
+    MoeFusedParams mp{(uint32_t)c.experts, (uint32_t)c.top_k, H, F, L.shared_down.k, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank};
+    gpu.dispatch("q4moe_route_gate_up", (F + 7) / 8, c.top_k, 64,
+                 {gpu.addr(*L.experts_gate_up.w), gpu.addr(*L.experts_gate_up.sb), mixed.addr, moe_h.addr, router.addr, sel.addr, sel_w.addr}, &mp, sizeof(mp));
     gpu.barrier();
-    gpu.dispatch("q4moe_gate_up", (F + 7) / 8, c.top_k, 64, {gpu.addr(*L.experts_gate_up.w), gpu.addr(*L.experts_gate_up.sb), mixed.addr, moe_h.addr, sel.addr},
-                 &mp, sizeof(mp));
-    gpu.barrier();
-    MoeParams dp{(uint32_t)c.experts, (uint32_t)c.top_k, F, H};
-    gpu.dispatch("q4moe_down", (H + 7) / 8, 1, 64,
-                 {gpu.addr(*L.experts_down.w), gpu.addr(*L.experts_down.sb), moe_h.addr, y.addr, sel.addr, sel_w.addr}, &dp, sizeof(dp));
+    MoeFusedParams dp{(uint32_t)c.experts, (uint32_t)c.top_k, F, H, L.shared_down.k, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank};
+    gpu.dispatch("q4moe_down_inject", (H + 7) / 8, 1, 64,
+                 {gpu.addr(*L.experts_down.w), gpu.addr(*L.experts_down.sb), moe_h.addr, gpu.addr(*L.shared_down.w), gpu.addr(*L.shared_down.sb), ffn.addr,
+                  gate.addr, sel.addr, sel_w.addr, streams.addr, down.addr},
+                 &dp, sizeof(dp));
     gpu.barrier();
 }
 
 void Qwen4Gpu::encode_layer(Layer &L, uint32_t slot) {
     const Qwen4Config &c = cfg;
     if (L.ple >= 0) encode_ple(L, slot);
-    encode_hyper(L.attn_hc, true);
+    encode_hyper(L.attn_hc);
     gemv("gemv_q4", L.proj_in, mixed.addr, proj.addr);
     gpu.barrier();
     if (L.linear) {
@@ -290,7 +286,7 @@ void Qwen4Gpu::encode_layer(Layer &L, uint32_t slot) {
                       gpu.addr(*L.gnorm), L.ssm[in].addr, lin_y.addr, L.ssm[out].addr},
                      &dp, sizeof(dp));
         gpu.barrier();
-        gemv("gemv_q4", L.proj_out, lin_y.addr, y.addr);
+        gemv_inject(L.proj_out, lin_y.addr);
     } else {
         AttnParams ap{(uint32_t)c.heads, (uint32_t)c.kv_heads, (uint32_t)c.rope_dims, pos, max_ctx, max_ctx / kChunk, c.eps, c.rope_theta,
                       1.0f / std::sqrt((float)c.head_dim), L.proj_in.rows, 1, 0};
@@ -302,13 +298,10 @@ void Qwen4Gpu::encode_layer(Layer &L, uint32_t slot) {
         gpu.barrier();
         gpu.dispatch("attn_combine", c.heads, 1, c.head_dim, {part.addr, proj.addr, att.addr}, &ap, sizeof(ap));
         gpu.barrier();
-        gemv("gemv_q4", L.proj_out, att.addr, y.addr);
+        gemv_inject(L.proj_out, att.addr);
     }
-    gpu.barrier();
-    encode_inject(false);
-    encode_hyper(L.mlp_hc, true);
+    encode_hyper(L.mlp_hc);
     encode_moe(L);
-    encode_inject(true);
 }
 
 void Qwen4Gpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
@@ -318,7 +311,7 @@ void Qwen4Gpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
     EmbedParams ep{H, slot};
     gpu.dispatch("embed_q4", (H / 8 + 255) / 256, 1, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), streams.addr, tokens.addr}, &ep, sizeof(ep));
     gpu.barrier();
-    HcParams hp{H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, c.eps, 0, 0};
+    HcParams hp{H, (uint32_t)c.hc};
     gpu.dispatch("hc_tile", (H * (c.hc - 1) + 255) / 256, 1, 256, {streams.addr}, &hp, sizeof(hp));
     gpu.barrier();
     auto dump = [&]() {
@@ -332,7 +325,7 @@ void Qwen4Gpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {
         encode_layer(L, slot);
         dump();
     }
-    encode_hyper(mix, false);
+    encode_hyper(mix);
     gemv("gemv_q4", lm_head, mixed.addr, logits.addr);
     gpu.barrier();
     pos++;
