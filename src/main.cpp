@@ -5,6 +5,7 @@
 #include "inkling_gpu.h"
 #include "json.h"
 #include "log.h"
+#include "qwen4_gpu.h"
 #include "qwen_gpu.h"
 #include "sampler.h"
 #include "server.h"
@@ -282,6 +283,106 @@ int run_qwen_dspine(const Args &a, QwenGpu &model, Tokenizer &tok, const std::ve
     return 0;
 }
 
+int run_qwen4(const Args &a, const std::string &dir) {
+    for (const char *k : {"--spec", "--prefill-chunk", "--prompt-cache", "--dspine", "--dspark"})
+        if (a.kv.count(k)) MINF_FAIL("%s is not supported for qwen4 models", k);
+    const bool think = !a.flags.count("--no-think");
+    SamplerParams sp;
+    sp.temperature = (float)num(a, "--temp", "1.0", 0, 100);
+    if (sp.temperature > 0 && sp.temperature < 1e-3f) MINF_FAIL("--temp must be 0 (greedy) or >= 0.001");
+    sp.top_k = (int)integer(a, "--top-k", "20", 0, 1 << 30);
+    sp.top_p = (float)num(a, "--top-p", "0.95", 0, 1);
+    sp.min_p = (float)num(a, "--min-p", "0", 0, 1);
+    sp.presence_penalty = (float)num(a, "--presence", "0", -100, 100);
+    sp.repetition_penalty = (float)num(a, "--repeat", "1", 0, 100);
+    sp.seed = (uint64_t)integer(a, "--seed", "0", 0, (int64_t)1 << 53);
+    const int n_max = (int)integer(a, "-n", "512", 1, 1 << 30);
+    Tokenizer tok(dir + "/tokenizer.json");
+    std::string text = a.get("-p", "");
+    if (!a.flags.count("--raw")) text = render_qwen4_chat({{"user", text, "", "", "", Json()}}, think ? a.get("--effort", "high") : "off", Json());
+    const std::vector<int32_t> prompt = tok.encode(text);
+    if (prompt.empty()) MINF_FAIL("empty prompt");
+    const std::set<int32_t> eos = eos_ids(dir);
+    Qwen4Gpu model(dir, (uint32_t)integer(a, "--ctx", "2048", 256, 1 << 20));
+    if (prompt.size() + (size_t)n_max > model.max_ctx) MINF_FAIL("prompt plus -n exceeds --ctx %u", model.max_ctx);
+    Sampler sampler(sp);
+    const bool greedy = sp.temperature == 0, gpu_top = !greedy && sp.top_k >= 1 && sp.top_k <= 32;
+    MINF_LOG("sampling path: %s", greedy ? "gpu greedy" : gpu_top ? "gpu top-k" : "cpu full logits");
+    const double t0 = now();
+    model.prefill(prompt.data(), (uint32_t)prompt.size() - 1);
+    const double t1 = now();
+    std::vector<int32_t> out, pending;
+    std::vector<Candidate> top;
+    std::vector<float> logits;
+    std::string shown;
+    size_t printed = 0;
+    int32_t last = prompt.back();
+    while ((int)out.size() < n_max) {
+        int32_t id;
+        if (greedy) {
+            if (pending.empty()) {
+                pending = model.greedy(last, (uint32_t)std::min(16, n_max - (int)out.size()), sp.presence_penalty, sp.repetition_penalty);
+                std::reverse(pending.begin(), pending.end());
+            }
+            id = pending.back();
+            pending.pop_back();
+        } else if (gpu_top) {
+            id = sampler.sample_top(model.forward_top(last, (uint32_t)sp.top_k, sp.presence_penalty, sp.repetition_penalty));
+            model.mark_seen(id);
+        } else {
+            const float *l = model.forward(last);
+            logits.assign(l, l + model.cfg.vocab);
+            id = sampler.sample(logits);
+        }
+        if (eos.count(id)) break;
+        if (out.empty()) MINF_LOG("first token %.0f ms after start of prompt processing", (now() - t0) * 1e3);
+        out.push_back(id);
+        last = id;
+        tok.decode_append(id, shown);
+        const size_t done = complete_utf8(shown);
+        fwrite(shown.data() + printed, 1, done - printed, stdout);
+        fflush(stdout);
+        printed = done;
+    }
+    const double t2 = now();
+    fwrite(shown.data() + printed, 1, shown.size() - printed, stdout);
+    printf("\n");
+    if (prompt.size() > 1) MINF_LOG("prompt %zu tokens prefilled %.2f tok/s", prompt.size() - 1, (prompt.size() - 1) / (t1 - t0));
+    MINF_LOG("generated %zu tokens", out.size());
+    if (!out.empty()) MINF_LOG("decode %zu tokens %.2f tok/s", out.size(), out.size() / (t2 - t1));
+    return 0;
+}
+
+int bench_qwen4(const std::string &dir, int np, int ng) {
+    Qwen4Gpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));
+    const Qwen4Config &c = model.cfg;
+    double bytes = 0;
+    for (const Tensor &t : model.wf.tensors) {
+        if (t.name.rfind("embed.", 0) == 0 || t.name.find("ple_table") != std::string::npos) continue;
+        bytes += t.name.find(".experts_") != std::string::npos ? (double)t.bytes * c.top_k / c.experts : (double)t.bytes;
+    }
+    std::vector<int32_t> ptoks;
+    for (int i = 0; i + 1 < np; i++) ptoks.push_back(1000 + i % 1000);
+    model.greedy(1000, 4, 0.0f, 1.0f);
+    model.reset();
+    const double t0 = now();
+    model.prefill(ptoks.data(), (uint32_t)ptoks.size());
+    const double t1 = now(), g1 = model.gpu.gpu_seconds;
+    int32_t last = 1000 + (np - 1) % 1000;
+    for (int done = 0; done < ng;) {
+        const uint32_t n = (uint32_t)std::min(ng - done, 256);
+        last = model.greedy(last, n, 0.0f, 1.0f).back();
+        done += (int)n;
+    }
+    const double t2 = now(), gpu_busy = model.gpu.gpu_seconds - g1, tg = ng / (t2 - t1), gbs = bytes * tg / 1e9;
+    printf("pp%d\t%.2f tok/s\n", np - 1, (np - 1) / (t1 - t0));
+    printf("tg%d\t%.2f tok/s\n", ng, tg);
+    printf("bytes_per_token\t%.3f GB\t(%d of %d experts, n-gram table rows and embedding rows not counted)\n", bytes / 1e9, c.top_k, c.experts);
+    printf("bandwidth\t%.1f GB/s\t%.1f%% of %.1f GB/s\n", gbs, 100.0 * gbs / kPeakGBs, kPeakGBs);
+    printf("submit_sync_overhead\t%.2f%%\t(gpu busy %.1f ms of %.1f ms decode wall)\n", 100.0 * (1.0 - gpu_busy / (t2 - t1)), gpu_busy * 1e3, (t2 - t1) * 1e3);
+    return 0;
+}
+
 int cmd_run(int argc, char **argv) {
     Args a = parse(argc, argv, {"--raw", "--no-think"},
                    {"-m", "-p", "-n", "--effort", "--temp", "--top-k", "--top-p", "--min-p", "--presence", "--repeat",
@@ -292,6 +393,7 @@ int cmd_run(int argc, char **argv) {
         if (a.kv.count("--dspine")) MINF_FAIL("--dspine applies to qwen models only");
         return run_inkling(a, dir);
     }
+    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "qwen4_moe") return run_qwen4(a, dir);
     if (a.kv.count("--dspark")) MINF_FAIL("--dspark applies to inkling models only");
     check_qwen(dir);
     bool think = !a.flags.count("--no-think");
@@ -464,6 +566,10 @@ int cmd_bench(int argc, char **argv) {
     if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "inkling2_loop") {
         if (a.kv.count("--prefill-chunk")) MINF_FAIL("--prefill-chunk applies to qwen models only");
         return bench_inkling(dir, np, ng);
+    }
+    if (json_parse_file(dir + "/config.json").at("model_type").as_string() == "qwen4_moe") {
+        if (a.kv.count("--prefill-chunk")) MINF_FAIL("--prefill-chunk applies to qwen3_5 models only");
+        return bench_qwen4(dir, np, ng);
     }
     check_qwen(dir);
     QwenGpu model(dir, (uint32_t)((np + ng + 255) / 256 * 256));

@@ -195,3 +195,95 @@ std::string render_inkling_chat(const std::vector<ChatMessage> &messages, const 
     if (!emitted) out += effort_msg;
     return out;
 }
+
+std::string render_qwen4_chat(const std::vector<ChatMessage> &messages, const std::string &effort, const Json &tools, bool add_generation_prompt) {
+    if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off")
+        MINF_FAIL("chat: unsupported reasoning effort %s (xhigh, high, low, off)", effort.c_str());
+    std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (tools.kind == Json::Array && !tools.arr.empty()) {
+        out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within "
+               "<tools></tools> XML tags:\n<tools>\n";
+        for (const Json &t : tools.arr) {
+            if (t.kind != Json::Object) MINF_FAIL("chat: a tool spec must be an object");
+            const Json *type = t.find("type"), *fn = t.find("function");
+            if (type && type->kind == Json::String && type->s == "function" && fn) {
+                out += json_dump(t, false, false);
+            } else {
+                Json w;
+                w.kind = Json::Object;
+                Json ty;
+                ty.kind = Json::String;
+                ty.s = "function";
+                w.obj = {{"type", ty}, {"function", fn ? *fn : t}};
+                out += json_dump(w, false, false);
+            }
+            out += "\n";
+        }
+        out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+               "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    out += "<|im_end|>\n";
+    std::vector<const ChatMessage *> order, pending;
+    std::vector<int> pending_pos;
+    std::vector<std::string> call_ids;
+    bool unresolved = false;
+    auto flush = [&]() {
+        std::vector<size_t> idx(pending.size());
+        for (size_t i = 0; i < idx.size(); i++) idx[i] = i;
+        if (!unresolved) std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return pending_pos[a] < pending_pos[b]; });
+        for (size_t i : idx) order.push_back(pending[i]);
+        pending.clear();
+        pending_pos.clear();
+        unresolved = false;
+    };
+    for (const ChatMessage &m : messages) {
+        if (m.role != "tool") {
+            flush();
+            if (m.role == "assistant") {
+                call_ids.clear();
+                for (const Json &tc : m.tool_calls.arr) {
+                    const Json *id = tc.kind == Json::Object ? tc.find("id") : nullptr;
+                    if (id && id->kind != Json::Null) call_ids.push_back(id->kind == Json::String ? id->s : json_dump(*id, true, false));
+                }
+            }
+            order.push_back(&m);
+            continue;
+        }
+        int pos = -1;
+        for (size_t i = 0; i < call_ids.size() && pos < 0 && !m.tool_call_id.empty(); i++)
+            if (call_ids[i] == m.tool_call_id) pos = (int)i;
+        unresolved |= pos < 0;
+        pending.push_back(&m);
+        pending_pos.push_back(pos);
+    }
+    flush();
+    for (const ChatMessage *mp : order) {
+        const ChatMessage &m = *mp;
+        const std::string role = m.role == "developer" ? "system" : m.role;
+        if (role == "system" || role == "user") {
+            out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        } else if (role == "assistant") {
+            const std::string reasoning = trim(m.reasoning), content = trim(m.content);
+            out += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + content;
+            for (const Json &tc : m.tool_calls.arr) {
+                const Json &fn = tool_fn(tc);
+                const Json *name = fn.find("name"), *args = fn.find("arguments");
+                out += "<tool_call>\n<function=" + (name && name->kind == Json::String ? name->s : std::string()) + ">\n";
+                if (args && args->kind == Json::Object) {
+                    for (const auto &kv : args->obj)
+                        out += "<parameter=" + kv.first + ">\n" + (kv.second.kind == Json::String ? kv.second.s : json_dump(kv.second, false, false)) + "\n</parameter>\n";
+                } else if (args && args->kind != Json::Null && !(args->kind == Json::String && trim(args->s).empty())) {
+                    MINF_FAIL("chat: tool call arguments must be an object");
+                }
+                out += "</function>\n</tool_call>";
+            }
+            out += "<|im_end|>\n";
+        } else if (role == "tool") {
+            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        } else {
+            MINF_FAIL("chat: unsupported message role %s", m.role.c_str());
+        }
+    }
+    if (add_generation_prompt) out += effort == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>";
+    return out;
+}

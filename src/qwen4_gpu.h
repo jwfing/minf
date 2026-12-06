@@ -43,6 +43,8 @@ struct Qwen4Gpu {
     Qwen4Gpu(const std::string &mtw_dir, uint32_t max_ctx);
     // Logits for the next token; layer_out gets the streams after the embedding and after each layer.
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
+    // Runs the tokens through the model without reading logits.
+    void prefill(const int32_t *toks, uint32_t n);
     const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
     void mark_seen(int32_t token);

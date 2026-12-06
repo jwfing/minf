@@ -353,6 +353,20 @@ const float *Qwen4Gpu::forward(int32_t token, std::vector<float> *layer_out) {
     return (const float *)logits.cpu;
 }
 
+void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
+    for (uint32_t done = 0; done < n;) {
+        const uint32_t m = std::min(n - done, kMaxSteps);
+        for (uint32_t i = 0; i < m; i++) {
+            if (toks[done + i] < 0 || toks[done + i] >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", toks[done + i]);
+            ((uint32_t *)tokens.cpu)[i] = (uint32_t)toks[done + i];
+        }
+        gpu.begin();
+        for (uint32_t i = 0; i < m; i++) encode_step(i, nullptr);
+        gpu.end_and_wait();
+        done += m;
+    }
+}
+
 const std::vector<int32_t> &Qwen4Gpu::greedy(int32_t token, uint32_t n, float presence, float repetition) {
     if (token < 0 || token >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", token);
     if (n == 0 || n > kMaxSteps) MINF_FAIL("qwen4 gpu: greedy steps %u outside 1..%u", n, kMaxSteps);

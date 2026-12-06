@@ -42,6 +42,9 @@ int main() {
                 const Json *e = c.find("reasoning_effort");
                 const Json *tools = c.find("tools");
                 text = render_inkling_chat(msgs, e && e->kind == Json::String ? e->as_string() : "", tools ? *tools : Json());
+            } else if (tpl && tpl->as_string() == "qwen4") {
+                const Json *tools = c.find("tools");
+                text = render_qwen4_chat(msgs, c.at("reasoning_effort").as_string(), tools ? *tools : Json(), c.at("add_generation_prompt").b);
             } else {
                 ChatOptions opt;
                 opt.enable_thinking = c.at("enable_thinking").b;

@@ -9,7 +9,7 @@ from transformers import AutoTokenizer
 ROOT = Path(__file__).resolve().parent.parent
 DUMP = ROOT / "build/tokenize_dump"
 WHICH = sys.argv[1] if len(sys.argv) > 1 else "qwen"
-MODEL = ROOT / ("models/thinkingmachines__Inkling-2-Mini" if WHICH == "inkling" else "models/mlx-community__Qwen3.8-27B-4bit")
+MODEL = ROOT / {"inkling": "models/thinkingmachines__Inkling-2-Mini", "qwen4": "models/qwen4-35b-a3b"}.get(WHICH, "models/mlx-community__Qwen3.8-27B-4bit")
 
 
 def fuzz(rng, n):
@@ -112,12 +112,22 @@ tool_chats = [
         {"id": "c3", "type": "function", "function": {"name": "add", "arguments": {"a": FLOATS, "b": 100000.0}}}]},
      {"role": "tool", "tool_call_id": "c3", "content": "ok"}],
 ]
+if WHICH == "qwen4":
+    tool_chats.append([{"role": "user", "content": "both"}, {"role": "assistant", "content": "", "tool_calls": [call1, call2]},
+                       {"role": "tool", "tool_call_id": "c2", "content": "3.5"}, {"role": "tool", "tool_call_id": "c1", "content": "rain"},
+                       {"role": "developer", "content": "dev"}, {"role": "user", "content": "more"}])
 for m in tool_chats:
     if WHICH == "inkling":
         chats.append({"messages": m, "reasoning_effort": "low", "tools": TOOLS})
     else:
         chats.append({"messages": m, "enable_thinking": True, "reasoning_effort": "xhigh", "add_generation_prompt": True, "tools": TOOLS})
 
+if WHICH == "qwen4":
+    # Qwen4 has one effort setting: thinking off is effort "off", and its levels are xhigh, high and low.
+    for c in chats:
+        e = {"medium": "high"}.get(c.get("reasoning_effort"), c.get("reasoning_effort"))
+        c["reasoning_effort"] = e if c.get("enable_thinking", True) else "off"
+        c["enable_thinking"] = None
 req = {"tokenizer": str(MODEL / "tokenizer.json"), "template": WHICH, "cases": [{"text": t} for t in texts] + chats}
 out = subprocess.run([str(DUMP)], input=json.dumps(req).encode(), capture_output=True, check=True).stdout.decode()
 results = [json.loads(line) for line in out.split("\n") if line]
@@ -138,6 +148,9 @@ for case, res in zip(req["cases"], results):
     else:
         if WHICH == "inkling":
             text = tok.apply_chat_template(case["messages"], tokenize=False, reasoning_effort=case["reasoning_effort"], tools=case.get("tools"))
+        elif WHICH == "qwen4":
+            text = tok.apply_chat_template(case["messages"], tokenize=False, add_generation_prompt=case["add_generation_prompt"],
+                                           reasoning_effort=case["reasoning_effort"], tools=case.get("tools"))
         else:
             text = tok.apply_chat_template(case["messages"], tokenize=False,
                                            add_generation_prompt=case["add_generation_prompt"],
