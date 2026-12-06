@@ -161,6 +161,18 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 - [x] T15.4 DSpine sampled drafts (draft distribution over the 16 refined candidates, CPU acceptance) and `minf serve --dspine` with draft state in the prompt cache (sampled 10-prompt mean, two seeds and two settings: MTP 39.4 tok/s → DSpine 43.5).
 - [x] T15.5 DSpine adaptive block size: 5 while recent acceptance is below 2 drafts per round, else the full block (greedy 10-prompt mean 45.1 → 45.8 tok/s, sampled 45.8 → 47.1; Chinese 25.0 → 27.1).
 
+## M16 Qwen4-35B-A3B (MLX 4-bit, text only)
+
+Model: `qwen4_moe`, 40 layers (30 DeltaNet, 10 indexed attention), 4 hyper-connection streams, 256 experts top 8 plus a gated shared expert, PLE n-gram embeddings at layer index 1, QSA indexer (budget 2048 tokens). Reference: transformers `qwen4_exp`, run layer by layer on dequantized MLX weights.
+
+- [x] T16.1 Reference logits: `tests/qwen4_reference.py` runs the transformers layers one at a time on the dequantized MLX weights and writes logits for fixed prompts.
+- [ ] T16.2 Conversion: `minf convert` for `qwen4_moe` to mtw (xor8 4-bit, fused projections, experts per layer, PLE tables, no vision tower).
+- [ ] T16.3 CPU reference `Qwen4Ref` matching T16.1 logits, context up to the indexer budget.
+- [ ] T16.4 GPU decode: hyper-connections, MoE router and expert GEMV, PLE, DeltaNet with sigmoid output gate, attention; greedy output identical to `Qwen4Ref`.
+- [ ] T16.5 QSA indexer for contexts past 2048 tokens.
+- [ ] T16.6 Batched prefill.
+- [ ] T16.7 `minf serve` and chat template.
+
 ## Later
 
 - Vision input.
