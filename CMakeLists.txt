@@ -70,6 +70,8 @@ add_executable(qwen_dump tests/qwen_dump.cpp src/json.cpp src/weights.cpp src/de
 add_dependencies(qwen_dump minf_metallib)
 set_source_files_properties(src/gpu.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(qwen_dump "-framework Accelerate" "-framework Metal" "-framework Foundation" "-framework IOKit")
+add_executable(qwen4_dump tests/qwen4_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/qwen4_ref.cpp)
+target_link_libraries(qwen4_dump "-framework Accelerate")
 add_executable(sampler_dump tests/sampler_dump.cpp src/json.cpp src/sampler.cpp)
 add_executable(tokenize_dump tests/tokenize_dump.mm src/json.cpp src/tokenizer.mm src/chat.cpp)
 target_compile_options(tokenize_dump PRIVATE -fobjc-arc)

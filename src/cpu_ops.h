@@ -18,7 +18,7 @@ inline float softplus(float x) { return std::max(x, 0.0f) + std::log1p(std::exp(
 struct DeltaNetDims {
     int C, K, Hk, Hv, Dk, Dv;
     float eps;
-    bool tiled;
+    bool tiled, sigmoid_gate = false;
 };
 
 inline void deltanet_step(const DeltaNetDims &d, const float *qkv, const float *z, const float *a, const float *b,
@@ -60,7 +60,10 @@ inline void deltanet_step(const DeltaNetDims &d, const float *qkv, const float *
             y[(size_t)hv * d.Dv + dv] = yy;
         }
         rms_norm(y + hv * d.Dv, gw, d.Dv, d.eps, y + hv * d.Dv);
-        for (int dv = 0; dv < d.Dv; dv++) y[(size_t)hv * d.Dv + dv] *= silu(z[(size_t)hv * d.Dv + dv]);
+        for (int dv = 0; dv < d.Dv; dv++) {
+            const float zz = z[(size_t)hv * d.Dv + dv];
+            y[(size_t)hv * d.Dv + dv] *= d.sigmoid_gate ? sigmoid(zz) : silu(zz);
+        }
     }
 }
 

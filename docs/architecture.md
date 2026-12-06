@@ -46,7 +46,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `src/json.h`, `src/json.cpp` | JSON parser and `json_dump` (matches Python `json.dumps(ensure_ascii=False)`) |
 | `src/sampler.h`, `src/sampler.cpp` | CPU sampler and speculative acceptance rule |
 | `src/qwen_ref.h`, `src/qwen_ref.cpp` | Qwen CPU fp32 reference (tests only) |
-| `src/qwen4_ref.h`, `src/qwen4_ref.cpp` | Qwen4-35B-A3B config and PLE n-gram hashing |
+| `src/qwen4_ref.h`, `src/qwen4_ref.cpp` | Qwen4-35B-A3B config, PLE n-gram hashing and CPU fp32 reference (tests only) |
 | `src/qwen_gpu.h`, `src/qwen_gpu.cpp` | `QwenGpu`: decode, batched prefill, MTP speculative decoding, prompt cache |
 | `src/inkling_ref.h`, `src/inkling_ref.cpp` | `InklingRef`: Inkling CPU fp32 reference; reads native, GGUF or mtw |
 | `src/inkling_gpu.h`, `src/inkling_gpu.cpp` | `InklingGpu`: decode, batched prefill, `InkTune`, memory budget, prompt cache |

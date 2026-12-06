@@ -272,15 +272,15 @@ void dequant_row(const Tensor &t, int64_t row, float *out) {
 }
 
 void dequant_mlx_row(const Tensor &w, const Tensor &scales, const Tensor &biases, int64_t row, float *out) {
-    if (w.dtype != DType::U32 || scales.dtype != DType::BF16 || biases.dtype != DType::BF16 || w.shape.size() != 2 ||
-        scales.shape != biases.shape || scales.shape.size() != 2 || scales.shape[0] != w.shape[0])
+    if (w.dtype != DType::U32 || scales.dtype != DType::BF16 || biases.dtype != DType::BF16 || w.shape.size() < 2 ||
+        scales.shape != biases.shape || scales.shape.size() != w.shape.size() || tensor_rows(scales) != tensor_rows(w))
         MINF_FAIL("tensor %s: not an MLX affine quantized weight", w.name.c_str());
-    int64_t groups = scales.shape[1], words = w.shape[1];
+    int64_t groups = scales.shape.back(), words = w.shape.back();
     int64_t in = groups * 64, bits = words * 32 / in;
     if (bits != 4 || words * 32 != in * bits)
         MINF_FAIL("tensor %s: expected 4-bit group-64 MLX weight, got %lld words for %lld groups", w.name.c_str(),
                  (long long)words, (long long)groups);
-    if (row < 0 || row >= w.shape[0]) MINF_FAIL("tensor %s: row %lld out of range", w.name.c_str(), (long long)row);
+    if (row < 0 || row >= tensor_rows(w)) MINF_FAIL("tensor %s: row %lld out of range", w.name.c_str(), (long long)row);
     const uint8_t *q = w.data + (uint64_t)row * words * 4;
     const uint8_t *s = scales.data + (uint64_t)row * groups * 2, *bi = biases.data + (uint64_t)row * groups * 2;
     for (int64_t g = 0; g < groups; g++) {

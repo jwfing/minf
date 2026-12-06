@@ -15,7 +15,7 @@ This builds `build/minf`, `build/minf.metallib`, the test binaries and the bench
 
 ## Models
 
-Tests expect converted models at fixed paths under `models/` (see the model table in [README.md](README.md)): `models/qwen3.8-27b-mtw`, `models/qwen3.8-27b-iq3s-mtw`, `models/inkling-2-mini-mtw`, plus the source directories. [`tools/download_models.sh`](tools/download_models.sh) fetches every file the tests and baselines use.
+Tests expect converted models at fixed paths under `models/` (see the model table in [README.md](README.md)): `models/qwen3.8-27b-mtw`, `models/qwen3.8-27b-iq3s-mtw`, `models/inkling-2-mini-mtw`, `models/qwen4-35b-a3b-mtw` (from `models/qwen4-35b-a3b`, `mlx-community/Qwen4-35B-A3B-4bit`), plus the source directories. [`tools/download_models.sh`](tools/download_models.sh) fetches every file the tests and baselines use.
 
 ## Python environment
 
@@ -50,6 +50,7 @@ Python checks (`.venv/bin/python tests/<script>`):
 - `check_prompt_cache.py [qwen|inkling]`: prompt-cache hits produce identical output and meet the first-token limits.
 - `check_dspark.py`: DSpark speculative output identical to per-token greedy (may differ at logit near-ties, see [docs/inkling.md](docs/inkling.md)).
 - `check_inkling_layers.py`: Inkling layers against transformers layer classes.
+- `check_qwen4.py ref`: `Qwen4Ref` streams and logits against `qwen4_reference.py` (transformers `qwen4_exp` layers, one at a time, on the dequantized MLX weights).
 - `check_inkling.py`: Inkling end to end against llama.cpp on the same GGUF.
 - `check_inkling_mtw.py`, `check_inkling_formats.py`, `check_inkling_dequant.py`: Inkling conversion and expert dequantization.
 - `check_tokenizer.py qwen|inkling`: tokenizer and chat templates (including tools) against transformers.

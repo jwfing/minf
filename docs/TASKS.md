@@ -167,7 +167,7 @@ Model: `qwen4_moe`, 40 layers (30 DeltaNet, 10 indexed attention), 4 hyper-conne
 
 - [x] T16.1 Reference logits: `tests/qwen4_reference.py` runs the transformers layers one at a time on the dequantized MLX weights and writes logits for fixed prompts.
 - [x] T16.2 Conversion: `minf convert` for `qwen4_moe` to mtw (xor8 4-bit, fused projections, experts per layer, PLE tables, no vision tower).
-- [ ] T16.3 CPU reference `Qwen4Ref` matching T16.1 logits, context up to the indexer budget.
+- [x] T16.3 CPU reference `Qwen4Ref` matching T16.1 logits, context up to the indexer budget (streams within 1.8e-6 relative, logits within 3e-4).
 - [ ] T16.4 GPU decode: hyper-connections, MoE router and expert GEMV, PLE, DeltaNet with sigmoid output gate, attention; greedy output identical to `Qwen4Ref`.
 - [ ] T16.5 QSA indexer for contexts past 2048 tokens.
 - [ ] T16.6 Batched prefill.

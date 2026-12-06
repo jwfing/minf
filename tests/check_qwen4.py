@@ -1,0 +1,35 @@
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
+MODEL = ROOT / ("models/qwen4-35b-a3b" if BACKEND == "ref" else "models/qwen4-35b-a3b-mtw")
+REF = ROOT / ".tmp/qwen4_ref.npz"
+TMP = ROOT / ".tmp"
+
+if not REF.exists():
+    subprocess.run([sys.executable, str(ROOT / "tests/qwen4_reference.py")], check=True)
+ref = np.load(REF)
+ids, want_logits, want_hidden = ref["ids"], ref["logits"], ref["hidden"]
+S, V = want_logits.shape
+logits_path, streams_path = TMP / f"qwen4_{BACKEND}_logits.f32", TMP / f"qwen4_{BACKEND}_streams.f32"
+subprocess.run([str(ROOT / "build/qwen4_dump"), BACKEND, str(MODEL), str(logits_path), str(streams_path)],
+               input=" ".join(map(str, ids)), text=True, check=True)
+got_logits = np.fromfile(logits_path, dtype=np.float32).reshape(S, V)
+got_hidden = np.fromfile(streams_path, dtype=np.float32).reshape(S, want_hidden.shape[0], -1).transpose(1, 0, 2)
+
+worst = 0.0
+for li in range(want_hidden.shape[0]):
+    rel = np.abs(got_hidden[li] - want_hidden[li]).max() / np.abs(want_hidden[li]).max()
+    worst = max(worst, rel)
+    if li % 8 == 0 or li == want_hidden.shape[0] - 1:
+        print(f"streams after {'embedding' if li == 0 else f'layer {li - 1}'}: max rel diff {rel:.2e}")
+diff = np.abs(got_logits - want_logits).max()
+same = (got_logits.argmax(-1) == want_logits.argmax(-1)).mean()
+print(f"logits: max abs diff {diff:.4f}, range {want_logits.min():.2f}..{want_logits.max():.2f}, argmax agreement {same:.3f}")
+ok = same == 1.0 and diff < 0.1 and worst < 1e-2
+print("PASS" if ok else "FAIL")
+sys.exit(0 if ok else 1)
