@@ -230,18 +230,19 @@ WeightFile load_weights(const std::string &path) {
     WeightFile w;
     struct stat st;
     if (stat(path.c_str(), &st) != 0) MINF_FAIL("cannot stat %s", path.c_str());
-    if (S_ISDIR(st.st_mode) && stat((path + "/model.mtw").c_str(), &st) == 0) {
+    const bool dir = S_ISDIR(st.st_mode);
+    if (dir && stat((path + "/model.mtw").c_str(), &st) == 0) {
         MINF_LOG("mmap %s/model.mtw", path.c_str());
         w.format = "mtw";
         w.files.push_back(std::make_unique<MappedFile>(path + "/model.mtw"));
         load_safetensors(w, *w.files.back());
-    } else if (S_ISDIR(st.st_mode) && stat((path + "/model.safetensors.index.json").c_str(), &st) != 0 &&
+    } else if (dir && stat((path + "/model.safetensors.index.json").c_str(), &st) != 0 &&
                stat((path + "/model.safetensors").c_str(), &st) == 0) {
         MINF_LOG("mmap %s/model.safetensors", path.c_str());
         w.format = "safetensors";
         w.files.push_back(std::make_unique<MappedFile>(path + "/model.safetensors"));
         load_safetensors(w, *w.files.back());
-    } else if (S_ISDIR(st.st_mode)) {
+    } else if (dir) {
         std::string index = path + "/model.safetensors.index.json";
         Json j = json_parse_file(index);
         std::set<std::string> shards;
