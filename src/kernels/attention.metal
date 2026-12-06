@@ -52,8 +52,8 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const float *
     }
 }
 
-// One threadgroup per block of G query heads that share a kv head, for one context chunk.
-template <uint G>
+// One threadgroup per block of G query heads that share a kv head, for one context chunk of C tokens.
+template <uint G, uint C>
 kernel void attn_partial(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
                          device const half *vcache [[buffer(2)]], device float *part [[buffer(3)]],
                          constant AttnParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
@@ -63,7 +63,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
     const uint nb = max(p.rows, 1u), b = tg.y % nb, h0 = tg.x * G, kvh = h0 / (p.hq / p.hkv), chunk = tg.y / nb, T = p.pos + b + 1;
     q += (ulong)b * p.hq * HD;
     part += (ulong)b * p.hq * p.n_chunks * (HD + 2);
-    const uint t0 = chunk * CHUNK, t1 = min(T, t0 + CHUNK);
+    const uint t0 = chunk * C, t1 = min(T, t0 + C);
     float qv[G][8];
     for (uint j = 0; j < G; j++)
         for (uint d = 0; d < 8; d++) qv[j][d] = q[(h0 + j) * HD + lane * 8 + d] * p.scale;
@@ -130,8 +130,8 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
 }
 
 #define PARTIAL_SIG (device const float *, device const half *, device const half *, device float *, constant AttnParams &, uint2, uint, uint)
-template [[host_name("attn_partial")]] kernel void attn_partial<QPK> PARTIAL_SIG;
-template [[host_name("attn_partial_g4")]] kernel void attn_partial<4> PARTIAL_SIG;
+template [[host_name("attn_partial")]] kernel void attn_partial<QPK, CHUNK> PARTIAL_SIG;
+template [[host_name("attn_partial_g4_c64")]] kernel void attn_partial<4, 64> PARTIAL_SIG;
 
 // Split-K decode attention for a batch of tokens: the 6 q heads of a kv head times nb tokens form a matrix (q in grouped layout), cut into BQ-row blocks.
 template <uint BQ>
@@ -211,10 +211,11 @@ kernel void attn_partial_mm(device const float *q [[buffer(0)]], device const ha
 #define MM_SIG (device const float *, device const half *, device const half *, device float *, constant AttnParams &, uint2, uint)
 template [[host_name("attn_partial_mm")]] kernel void attn_partial_mm<16> MM_SIG;
 
+template <uint C>
 kernel void attn_combine(device const float *part [[buffer(0)]], device const float *in [[buffer(1)]],
                          device float *out [[buffer(2)]], constant AttnParams &p [[buffer(3)]],
                          uint h [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-    uint used = (p.pos + CHUNK) / CHUNK;
+    uint used = (p.pos + C) / C;
     device const float *src = part + (ulong)h * p.n_chunks * (HD + 2);
     float mm = -INFINITY;
     for (uint c = 0; c < used; c++) mm = max(mm, src[c * (HD + 2)]);
@@ -227,6 +228,10 @@ kernel void attn_combine(device const float *part [[buffer(0)]], device const fl
     float gate = in[h * 2 * HD + HD + t];
     out[h * HD + t] = acc / ll / (1.0f + exp(-gate));
 }
+
+#define COMBINE_SIG (device const float *, device const float *, device float *, constant AttnParams &, uint, uint)
+template [[host_name("attn_combine")]] kernel void attn_combine<CHUNK> COMBINE_SIG;
+template [[host_name("attn_combine_c64")]] kernel void attn_combine<64> COMBINE_SIG;
 
 kernel void attn_prefill(device float *q [[buffer(0)]], device half *kcache [[buffer(1)]], device half *vcache [[buffer(2)]],
                          device const float *in [[buffer(3)]], device float *out [[buffer(4)]], constant AttnParams &p [[buffer(5)]],

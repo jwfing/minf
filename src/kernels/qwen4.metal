@@ -92,6 +92,8 @@ kernel void ple_mix(device float *streams [[buffer(0)]], device const float *kv 
     }
 }
 
+constant constexpr uint kHcDownRows = 4;
+
 struct HcGemvParams {
     uint rows, k, h, hc, lowrank;
     float eps;
@@ -102,11 +104,11 @@ kernel void hc_down(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
                     device float *y [[buffer(3)]], device const float4 *nw [[buffer(4)]], device float *inv [[buffer(5)]],
                     constant HcGemvParams &p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint row0 = (tg * nsg + sg) * 4;
-    if (row0 >= p.rows) return;
-    const uint n = min(4u, p.rows - row0), words4 = p.k / 32, groups = p.k / 64, per_stream = p.h / 32;
-    float acc[4][4] = {{0}}, sq[4] = {0};
-    for (uint c = lane; c < words4; c += 32) {
+    constexpr uint R = kHcDownRows;
+    threadgroup float red[32][R * 4 + 4];
+    const uint row0 = tg * R, n = min(R, p.rows - row0), words4 = p.k / 32, groups = p.k / 64, per_stream = p.h / 32;
+    float acc[R][4] = {{0}}, sq[4] = {0};
+    for (uint c = sg * 32 + lane; c < words4; c += nsg * 32) {
         const uint s = c / per_stream;
         float4 xv[8];
         float xs = 0;
@@ -130,14 +132,27 @@ kernel void hc_down(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
             acc[r][s] += sc.x * d + sc.y * xs;
         }
     }
-    float iv[4];
-    for (uint s = 0; s < 4; s++) iv[s] = s < p.hc ? rsqrt(simd_sum(sq[s]) / float(p.h) + p.eps) : 0.0f;
-    for (uint r = 0; r < 4; r++) {
-        float o = 0;
-        for (uint s = 0; s < p.hc; s++) o += iv[s] * simd_sum(acc[r][s]);
-        if (lane == r && r < n) y[row0 + r] = o;
+    for (uint s = 0; s < 4; s++) {
+        const float t = simd_sum(sq[s]);
+        for (uint r = 0; r < R; r++) acc[r][s] = simd_sum(acc[r][s]);
+        if (lane == 0) {
+            red[sg][R * 4 + s] = t;
+            for (uint r = 0; r < R; r++) red[sg][r * 4 + s] = acc[r][s];
+        }
     }
-    if (tg == 0 && sg == 0 && lane < p.hc) inv[lane] = iv[lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    // Lane v < R * 4 + 4 sums one (row, stream) partial or one stream's squares over the SIMD groups.
+    float v = 0;
+    if (lane < R * 4 + 4)
+        for (uint g = 0; g < nsg; g++) v += red[g][lane];
+    const uint s = lane % 4;
+    const float iv = s < p.hc ? rsqrt(simd_shuffle(v, R * 4 + s) / float(p.h) + p.eps) : 0.0f;
+    float o = lane < R * 4 ? v * iv : 0.0f;
+    o += simd_shuffle_xor(o, 1);
+    o += simd_shuffle_xor(o, 2);
+    if (lane < R * 4 && s == 0 && lane / 4 < n) y[row0 + lane / 4] = o;
+    if (tg == 0 && lane < p.hc) inv[lane] = iv;
 }
 
 // Hyper-connection up projection and mix: one SIMD group per hidden index, lane = stream * 8 + 32-wide chunk of the 256 low-rank inputs.
@@ -197,29 +212,28 @@ kernel void gemv_q4_inject(device const uint4 *w [[buffer(0)]], device const bfl
 }
 
 struct MoeFusedParams {
-    uint experts, top_k, k, rows, shared_k, h, hc, lowrank;
+    uint experts, top_k, k, rows, h, hc, lowrank;
 };
 
-// Top-k of the router logits within one SIMD group (lower index wins ties), in rank order, with softmax weights.
-static inline void route_topk(device const float *logits, uint experts, uint top_k, uint lane, thread uint *sel, thread float *wts) {
-    float v[32];
-    const uint per = (experts + 31) / 32;
-    for (uint j = 0; j < per; j++) v[j] = lane * per + j < experts ? logits[lane * per + j] : -INFINITY;
+// Top-k of at most 256 router logits within one SIMD group (lower index wins ties): lane k < top_k gets the k-th expert and its softmax weight.
+static inline void route_topk(device const float *logits, uint experts, uint top_k, uint lane, thread uint &sel, thread float &wt) {
+    float v[8];
+    for (uint j = 0; j < 8; j++) v[j] = lane * 8 + j < experts ? logits[lane * 8 + j] : -INFINITY;
+    float top = 0;
     for (uint k = 0; k < top_k; k++) {
-        float best = -INFINITY;
-        uint bi = 0xFFFFFFFFu;
-        for (uint j = 0; j < per; j++)
-            if (v[j] > best) best = v[j], bi = lane * per + j;
+        float best = v[0];
+        uint bj = 0;
+        for (uint j = 1; j < 8; j++)
+            if (v[j] > best) best = v[j], bj = j;
         const float mx = simd_max(best);
-        const uint id = simd_min(best == mx ? bi : 0xFFFFFFFFu);
-        sel[k] = id;
-        wts[k] = mx;
-        if (id / per == lane) v[id % per] = -INFINITY;
+        const uint id = simd_min(best == mx ? lane * 8 + bj : 0xFFFFFFFFu);
+        for (uint j = 0; j < 8; j++)
+            if (lane * 8 + j == id) v[j] = -INFINITY;
+        if (k == 0) top = mx;
+        if (lane == k) sel = id, wt = mx;
     }
-    const float mx = wts[0];
-    float sum = 0;
-    for (uint k = 0; k < top_k; k++) sum += wts[k] = exp(wts[k] - mx);
-    for (uint k = 0; k < top_k; k++) wts[k] /= sum;
+    const float e = lane < top_k ? exp(wt - top) : 0.0f;
+    wt = e / simd_sum(e);
 }
 
 // Routes, then gate and up of the expert in slot tg.y with SwiGLU; one SIMD group of the first threadgroup stores the selection.
@@ -227,13 +241,14 @@ kernel void q4moe_route_gate_up(device const uint4 *w [[buffer(0)]], device cons
                                 device float *h [[buffer(3)]], device const float *logits [[buffer(4)]], device uint *sel_out [[buffer(5)]],
                                 device float *w_out [[buffer(6)]], constant MoeFusedParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    uint sel[16];
-    float wts[16];
-    route_topk(logits, p.experts, p.top_k, lane, sel, wts);
-    if (tg.x == 0 && tg.y == 0 && sg == 0 && lane < p.top_k) sel_out[lane] = sel[lane], w_out[lane] = wts[lane];
+    uint sel = 0;
+    float wt = 0;
+    route_topk(logits, p.experts, p.top_k, lane, sel, wt);
+    if (tg.x == 0 && tg.y == 0 && sg == 0 && lane < p.top_k) sel_out[lane] = sel, w_out[lane] = wt;
+    const uint expert = simd_shuffle(sel, tg.y);
     const uint row0 = (tg.x * nsg + sg) * 4;
     if (row0 >= p.rows) return;
-    const uint n = min(4u, p.rows - row0), base = sel[tg.y] * 2 * p.rows;
+    const uint n = min(4u, p.rows - row0), base = expert * 2 * p.rows;
     uint rows[8];
     for (uint r = 0; r < 4; r++) {
         rows[r] = base + row0 + min(r, n - 1);
@@ -244,28 +259,48 @@ kernel void q4moe_route_gate_up(device const uint4 *w [[buffer(0)]], device cons
     if (lane < n) h[tg.y * p.rows + row0 + lane] = silu(out[lane]) * out[4 + lane];
 }
 
-// Weighted down projections of the selected experts plus the gated shared expert, added to every stream with its inject weight.
+// Weighted down projections of the selected experts plus the gated shared expert (slot top_k, one slot per half SIMD group), injected into every stream.
 kernel void q4moe_down_inject(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const float *h [[buffer(2)]],
-                              device const uint4 *ws [[buffer(3)]], device const bfloat2 *sbs [[buffer(4)]], device const float4 *hs [[buffer(5)]],
+                              device const uint4 *ws [[buffer(3)]], device const bfloat2 *sbs [[buffer(4)]], device const float *hs [[buffer(5)]],
                               device const float *gate [[buffer(6)]], device const uint *sel [[buffer(7)]], device const float *weights [[buffer(8)]],
                               device float *streams [[buffer(9)]], device const float *down [[buffer(10)]], constant MoeFusedParams &p [[buffer(11)]],
                               uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint row0 = (tg * nsg + sg) * 4;
     if (row0 >= p.rows) return;
-    const uint n = min(4u, p.rows - row0);
-    float total[4] = {0, 0, 0, 0}, out[4];
-    uint rows[4];
-    for (uint e = 0; e < p.top_k; e++) {
-        for (uint r = 0; r < 4; r++) rows[r] = sel[e] * p.rows + row0 + min(r, n - 1);
-        gemv_q4_acc<4, false>(w, sb, (device const float4 *)(h + e * p.k), nullptr, p.k, rows, n, lane, out);
-        for (uint r = 0; r < 4; r++) total[r] += weights[e] * out[r];
+    const uint n = min(4u, p.rows - row0), slot0 = lane / 16, words4 = p.k / 32, groups = p.k / 64;
+    float acc[4] = {0, 0, 0, 0};
+    for (uint e = slot0; e <= p.top_k; e += 2) {
+        const bool shared = e == p.top_k;
+        device const uint4 *we = shared ? ws : w;
+        device const bfloat2 *sbe = shared ? sbs : sb;
+        device const float4 *x = (device const float4 *)(shared ? hs : h + e * p.k);
+        const ulong base = shared ? 0 : (ulong)sel[e] * p.rows;
+        const float wt = shared ? sigmoid(gate[0]) : weights[e];
+        for (uint c = lane % 16; c < words4; c += 16) {
+            float4 xv[8];
+            float xs = 0;
+            for (uint i = 0; i < 8; i++) {
+                xv[i] = x[c * 8 + i] * wt;
+                xs += xv[i].x + xv[i].y + xv[i].z + xv[i].w;
+            }
+            for (uint r = 0; r < n; r++) {
+                const ulong row = base + row0 + r;
+                const uint4 q = we[row * words4 + c];
+                const float2 sc = float2(sbe[row * groups + c / 2]);
+                float d = 0;
+                for (uint j = 0; j < 4; j++) {
+                    const uint v = q[j] ^ 0x88888888u;
+                    const float4 a = xv[2 * j], b = xv[2 * j + 1];
+                    d += a.x * float(v & 15) + a.y * float((v >> 4) & 15) + a.z * float((v >> 8) & 15) + a.w * float((v >> 12) & 15) +
+                         b.x * float((v >> 16) & 15) + b.y * float((v >> 20) & 15) + b.z * float((v >> 24) & 15) + b.w * float(v >> 28);
+                }
+                acc[r] += sc.x * d + sc.y * xs;
+            }
+        }
     }
-    for (uint r = 0; r < 4; r++) rows[r] = row0 + min(r, n - 1);
-    gemv_q4_acc<4, false>(ws, sbs, hs, nullptr, p.shared_k, rows, n, lane, out);
-    const float g = sigmoid(gate[0]);
-    if (lane < n) {
-        const float v = total[lane] + g * out[lane];
-        for (uint s = 0; s < p.hc; s++) streams[(ulong)s * p.h + row0 + lane] += 2.0f * sigmoid(down[p.lowrank + s] / float(p.hc)) * v;
-    }
+    float out[4];
+    for (uint r = 0; r < 4; r++) out[r] = simd_sum(acc[r]);
+    if (lane < n)
+        for (uint s = 0; s < p.hc; s++) streams[(ulong)s * p.h + row0 + lane] += 2.0f * sigmoid(down[p.lowrank + s] / float(p.hc)) * out[lane];
 }
