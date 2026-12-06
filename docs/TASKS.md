@@ -166,7 +166,7 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 Model: `qwen4_moe`, 40 layers (30 DeltaNet, 10 indexed attention), 4 hyper-connection streams, 256 experts top 8 plus a gated shared expert, PLE n-gram embeddings at layer index 1, QSA indexer (budget 2048 tokens). Reference: transformers `qwen4_exp`, run layer by layer on dequantized MLX weights.
 
 - [x] T16.1 Reference logits: `tests/qwen4_reference.py` runs the transformers layers one at a time on the dequantized MLX weights and writes logits for fixed prompts.
-- [ ] T16.2 Conversion: `minf convert` for `qwen4_moe` to mtw (xor8 4-bit, fused projections, experts per layer, PLE tables, no vision tower).
+- [x] T16.2 Conversion: `minf convert` for `qwen4_moe` to mtw (xor8 4-bit, fused projections, experts per layer, PLE tables, no vision tower).
 - [ ] T16.3 CPU reference `Qwen4Ref` matching T16.1 logits, context up to the indexer budget.
 - [ ] T16.4 GPU decode: hyper-connections, MoE router and expert GEMV, PLE, DeltaNet with sigmoid output gate, attention; greedy output identical to `Qwen4Ref`.
 - [ ] T16.5 QSA indexer for contexts past 2048 tokens.

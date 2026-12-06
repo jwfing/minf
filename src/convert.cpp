@@ -4,6 +4,7 @@
 #include "inkling_ref.h"
 #include "json.h"
 #include "log.h"
+#include "qwen4_ref.h"
 #include "qwen_ref.h"
 #include "tokenizer.h"
 #include "weights.h"
@@ -106,28 +107,39 @@ struct Writer {
         out.push_back(OutTensor{dst, "Q8_0", {(int64_t)rows.size(), cols}, {{buf->data(), buf->size()}}, buf->size(), buf});
     }
 
-    void quant(const std::string &dst, const std::vector<std::string> &srcs) {
+    // Copies MLX 4-bit group-64 weights; with experts > 0 the sources are stacked [experts, rows, cols] and each expert's parts are kept together.
+    void quant(const std::string &dst, const std::vector<std::string> &srcs, int64_t experts = 0) {
         OutTensor w{dst + ".weight", "U32", {0, 0}, {}, 0, nullptr, true}, sb{dst + ".sb", "BF16", {0, 0}, {}, 0, nullptr};
         sb.owned = std::make_shared<std::vector<uint8_t>>();
+        const size_t dims = experts ? 3 : 2;
         for (const std::string &s : srcs) {
             const Tensor &tw = get(s + ".weight"), &ts = get(s + ".scales"), &tb = get(s + ".biases");
-            if (tw.shape.size() != 2 || ts.shape.size() != 2 || tw.dtype != DType::U32 || ts.dtype != DType::BF16 || tb.dtype != DType::BF16 || ts.shape != tb.shape ||
-                ts.shape[0] != tw.shape[0] || ts.shape[1] * 64 != tw.shape[1] * 8)
+            if (tw.shape.size() != dims || ts.shape.size() != dims || tw.dtype != DType::U32 || ts.dtype != DType::BF16 ||
+                tb.dtype != DType::BF16 || ts.shape != tb.shape || ts.shape[dims - 2] != tw.shape[dims - 2] ||
+                ts.shape[dims - 1] * 64 != tw.shape[dims - 1] * 8 || (experts && (tw.shape[0] != experts || ts.shape[0] != experts)))
                 MINF_FAIL("convert: %s is not a 4-bit group-64 MLX weight", s.c_str());
-            if (w.shape[1] && w.shape[1] != tw.shape[1]) MINF_FAIL("convert: %s has a different input size", s.c_str());
-            w.shape = {w.shape[0] + tw.shape[0], tw.shape[1]};
-            sb.shape = {sb.shape[0] + ts.shape[0], ts.shape[1] * 2};
-            w.pieces.push_back({tw.data, tw.bytes});
-            w.bytes += tw.bytes;
-            std::vector<uint8_t> &buf = *sb.owned;
-            size_t base = buf.size();
-            buf.resize(base + ts.bytes + tb.bytes);
-            for (uint64_t e = 0; e < ts.bytes / 2; e++) {
-                memcpy(&buf[base + 4 * e], ts.data + 2 * e, 2);
-                memcpy(&buf[base + 4 * e + 2], tb.data + 2 * e, 2);
-            }
-            sb.bytes += ts.bytes + tb.bytes;
+            if (w.shape[1] && w.shape[1] != tw.shape[dims - 1]) MINF_FAIL("convert: %s has a different input size", s.c_str());
+            w.shape[1] = tw.shape[dims - 1];
+            sb.shape[1] = ts.shape[dims - 1] * 2;
         }
+        std::vector<uint8_t> &buf = *sb.owned;
+        for (int64_t e = 0; e < std::max<int64_t>(experts, 1); e++)
+            for (const std::string &s : srcs) {
+                const Tensor &tw = get(s + ".weight"), &ts = get(s + ".scales"), &tb = get(s + ".biases");
+                const uint64_t wb = tw.bytes / std::max<int64_t>(experts, 1), sbytes = ts.bytes / std::max<int64_t>(experts, 1);
+                w.shape[0] += tw.shape[dims - 2];
+                sb.shape[0] += ts.shape[dims - 2];
+                w.pieces.push_back({tw.data + e * wb, wb});
+                w.bytes += wb;
+                const size_t base = buf.size();
+                buf.resize(base + 2 * sbytes);
+                const uint8_t *sp = ts.data + e * sbytes, *bp = tb.data + e * sbytes;
+                for (uint64_t i = 0; i < sbytes / 2; i++) {
+                    memcpy(&buf[base + 4 * i], sp + 2 * i, 2);
+                    memcpy(&buf[base + 4 * i + 2], bp + 2 * i, 2);
+                }
+                sb.bytes += 2 * sbytes;
+            }
         sb.pieces.push_back({sb.owned->data(), sb.bytes});
         out.push_back(w);
         out.push_back(sb);
@@ -288,6 +300,61 @@ void convert_mlx(const std::string &src, const std::string &dst, const std::stri
         }
     }
     w.write(dst, "\"model\":\"qwen3_5\",\"q4\":\"xor8\",\"v_heads\":\"grouped\"");
+    copy_files(src, dst);
+}
+
+void hyper_connection(Writer &w, const std::string &dst, const std::string &src) {
+    w.f32(dst + "_norm", src + "hc_norm.weight");
+    w.quant(dst + "_down", {src + "input_mix_weight_down"});
+    w.quant(dst + "_up", {src + "input_mix_weight_up"});
+}
+
+void convert_qwen4(const std::string &src, const std::string &dst) {
+    const Qwen4Config c = load_qwen4_config(src);
+    WeightFile wf = load_weights(src);
+    Writer w(wf);
+    const std::string m = "model.";
+    w.quant("embed", {m + "embed_tokens"});
+    w.quant("lm_head", {"lm_head"});
+    hyper_connection(w, "mix", m + "hyper_connection_mixer.");
+    for (int i = 0; i < c.layers; i++) {
+        const std::string p = m + "layers." + std::to_string(i) + ".", q = "l" + std::to_string(i) + ".";
+        hyper_connection(w, q + "attn_hc", p + "attn_hyper_connection.");
+        hyper_connection(w, q + "mlp_hc", p + "mlp_hyper_connection.");
+        if (c.linear[i]) {
+            const std::string a = p + "linear_attn.";
+            w.quant(q + "lin_in", {a + "in_proj_qkv", a + "in_proj_z", a + "in_proj_b", a + "in_proj_a"});
+            w.quant(q + "lin_out", {a + "out_proj"});
+            w.f32(q + "conv", a + "conv1d.weight");
+            w.f32(q + "ssm_a", a + "A_log", true);
+            w.f32(q + "dt_bias", a + "dt_bias");
+            w.f32(q + "gnorm", a + "norm.weight");
+        } else {
+            const std::string a = p + "self_attn.";
+            w.quant(q + "attn_in", {a + "q_proj", a + "k_proj", a + "v_proj", a + "indexer.index_qk_proj"});
+            w.quant(q + "attn_out", {a + "o_proj"});
+            w.f32(q + "q_norm", a + "q_norm.weight");
+            w.f32(q + "k_norm", a + "k_norm.weight");
+            w.f32(q + "idx_q_norm", a + "indexer.q_layernorm.weight");
+            w.f32(q + "idx_k_norm", a + "indexer.k_layernorm.weight");
+        }
+        const std::string f = p + "mlp.";
+        w.raw(q + "router", f + "gate.weight");
+        w.quant(q + "experts_gate_up", {f + "switch_mlp.gate_proj", f + "switch_mlp.up_proj"}, c.experts);
+        w.quant(q + "experts_down", {f + "switch_mlp.down_proj"}, c.experts);
+        w.quant(q + "shared_gate_up", {f + "shared_expert.gate_proj", f + "shared_expert.up_proj"});
+        w.quant(q + "shared_down", {f + "shared_expert.down_proj"});
+        w.quant(q + "shared_gate", {f + "shared_expert_gate"});
+        if (c.ple_index(i) < 0) continue;
+        const std::string e = p + "ple.";
+        for (int h = 0; h < c.ngram_heads(); h++) w.quant(q + "ple_table" + std::to_string(h), {e + "ple_embedding.ngram_embedding." + std::to_string(h)});
+        w.quant(q + "ple_kv", {e + "key_proj", e + "value_proj"});
+        w.f32(q + "ple_norm_key", e + "norm_key.weight");
+        w.f32(q + "ple_norm_query", e + "norm_query.weight");
+        w.f32(q + "ple_norm_conv", e + "norm_conv.weight");
+        w.f32(q + "ple_conv", e + "conv1d.weight");
+    }
+    w.write(dst, "\"model\":\"qwen4_moe\",\"q4\":\"xor8\",\"v_heads\":\"grouped\"");
     copy_files(src, dst);
 }
 
@@ -552,6 +619,10 @@ void convert_model(const std::string &src, const std::string &dst, const std::st
     if (!gguf && json_parse_file(src + "/config.json").at("model_type").as_string() == "inkling2_loop") {
         if (!extra.empty()) MINF_FAIL("convert: an inkling source takes no third argument");
         return convert_inkling(src, dst);
+    }
+    if (!gguf && json_parse_file(src + "/config.json").at("model_type").as_string() == "qwen4_moe") {
+        if (!extra.empty()) MINF_FAIL("convert: a qwen4_moe source takes no third argument");
+        return convert_qwen4(src, dst);
     }
     if (json_parse_file(cfg_dir + "/config.json").at("model_type").as_string() != "qwen3_5")
         MINF_FAIL("convert: %s is not a qwen3_5 model", cfg_dir.c_str());

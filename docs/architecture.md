@@ -46,6 +46,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `src/json.h`, `src/json.cpp` | JSON parser and `json_dump` (matches Python `json.dumps(ensure_ascii=False)`) |
 | `src/sampler.h`, `src/sampler.cpp` | CPU sampler and speculative acceptance rule |
 | `src/qwen_ref.h`, `src/qwen_ref.cpp` | Qwen CPU fp32 reference (tests only) |
+| `src/qwen4_ref.h`, `src/qwen4_ref.cpp` | Qwen4-35B-A3B config and PLE n-gram hashing |
 | `src/qwen_gpu.h`, `src/qwen_gpu.cpp` | `QwenGpu`: decode, batched prefill, MTP speculative decoding, prompt cache |
 | `src/inkling_ref.h`, `src/inkling_ref.cpp` | `InklingRef`: Inkling CPU fp32 reference; reads native, GGUF or mtw |
 | `src/inkling_gpu.h`, `src/inkling_gpu.cpp` | `InklingGpu`: decode, batched prefill, `InkTune`, memory budget, prompt cache |
@@ -92,21 +93,23 @@ Files are mmapped read-only. Tensor metadata (name, dtype, shape, bytes, pointer
 
 ```
 minf convert <mlx_model_dir> <out_dir> [mlx_mtp_dir]   # Qwen MLX 4-bit, optional MTP head
+minf convert <qwen4_mlx_dir> <out_dir>                 # Qwen4-35B-A3B MLX 4-bit, text only
 minf convert <dspine_dir> <out_dir> <qwen_mtw_dir>     # DSpine draft for that Qwen mtw
 minf convert <model.gguf> <out_dir> <hf_config_dir>    # Qwen GGUF; config and tokenizer from HF
 minf convert <inkling_dir> <out_dir>                   # Inkling native safetensors
 ```
 
-The converter dispatches on `model_type` (`qwen3_5` or `inkling2_loop`), or on the `DSpineDraftModel` architecture. For GGUF it checks the hyperparameters and the full vocabulary against the HF directory. It writes `model.mtw` and copies `config.json`, `generation_config.json`, `tokenizer.json` and `chat_template.jinja`.
+The converter dispatches on `model_type` (`qwen3_5`, `qwen4_moe` or `inkling2_loop`), or on the `DSpineDraftModel` architecture. For GGUF it checks the hyperparameters and the full vocabulary against the HF directory. It writes `model.mtw` and copies `config.json`, `generation_config.json`, `tokenizer.json` and `chat_template.jinja`.
 
 ## mtw format
 
 `model.mtw` ("Metal tensor weights") uses safetensors framing: an 8-byte little-endian header length, then a JSON header, then tensor data.
 
-- The `__metadata__` object holds `format: mtw` and `model` (`qwen3_5` or `inkling2_loop`). Qwen files also record `q4: xor8` and `v_heads` (`grouped` or `tiled` DeltaNet head order).
+- The `__metadata__` object holds `format: mtw` and `model` (`qwen3_5`, `qwen4_moe` or `inkling2_loop`). Qwen files also record `q4: xor8` and `v_heads` (`grouped` or `tiled` DeltaNet head order).
 - The header is padded so data starts on a 256-byte boundary. Every tensor starts 256-byte aligned.
 - Tensors are stored in the layout the kernels read, so loading is only mmap:
   - **Qwen MLX 4-bit**: packed U32 weights with each nibble XOR 0x88, plus a `.sb` tensor that interleaves BF16 scale and bias per group of 64. Matrices with a shared input are concatenated: q/k/v, gate/up, and the DeltaNet input projections. `A_log` is stored as −exp(A_log). An optional MTP head is stored under `mtp.*`.
+  - **Qwen4 MLX 4-bit**: the same 4-bit layout. Experts are stored expert by expert, each with its gate rows then its up rows; the indexer projection is fused into `attn_in`, PLE key and value into `ple_kv`; the router stays BF16; the vision tower is dropped. The n-gram hash constants are rebuilt from the config at load time.
   - **Qwen GGUF**: quantized tensors keep their original bytes; small tensors become F32.
   - **Inkling**: dense matrices as concatenated Q8_0, experts as native NVFP4 / MXFP8 bytes with contiguous rows per expert, everything else F32 ([inkling.md](inkling.md#conversion)).
 
