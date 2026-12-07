@@ -513,22 +513,50 @@ kernel void q4pf_dn_scan(device const float *proj [[buffer(0)]], device const fl
     const ulong so = (ulong)h * kDn * kDn + (ulong)part * SEG * kDn + col;
     float s[SEG];
     for (uint i = 0; i < SEG; i++) s[i] = state_in[so + i * kDn];
+    // Each thread loads its share of the next 16-row block into registers while the current block runs.
+    float4 pq[2], pk[2];
+    float pv[4], pa = 0, pb = 0;
+    auto fetch = [&](uint r0) {
+        const uint n = min(B, p.rows - r0);
+        for (uint u = 0; u < 2; u++) {
+            const uint i = t + u * 256;
+            if (i >= n * kDn / 4) break;
+            device const float4 *row = (device const float4 *)(qkv + (ulong)(r0 + i / (kDn / 4)) * p.channels);
+            pq[u] = row[kh * kDn / 4 + i % (kDn / 4)];
+            pk[u] = row[(p.hk + kh) * kDn / 4 + i % (kDn / 4)];
+        }
+        for (uint u = 0; u < 4; u++) {
+            const uint i = t + u * 256;
+            if (i >= n * 64) break;
+            pv[u] = qkv[(ulong)(r0 + i / 64) * p.channels + 2 * p.hk * kDn + h * kDn + tg.y * 64 + i % 64];
+        }
+        if (t < n) {
+            device const float *pr = proj + (ulong)(r0 + t) * p.stride;
+            pa = pr[p.a_off + h], pb = pr[p.b_off + h];
+        }
+    };
+    fetch(0);
     for (uint r0 = 0; r0 < p.rows; r0 += B) {
         const uint n = min(B, p.rows - r0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = t; i < n * kDn / 4; i += 256) {
-            device const float4 *row = (device const float4 *)(qkv + (ulong)(r0 + i / (kDn / 4)) * p.channels);
-            qs[i / (kDn / 4)][i % (kDn / 4)] = row[kh * kDn / 4 + i % (kDn / 4)];
-            ks[i / (kDn / 4)][i % (kDn / 4)] = row[(p.hk + kh) * kDn / 4 + i % (kDn / 4)];
+        for (uint u = 0; u < 2; u++) {
+            const uint i = t + u * 256;
+            if (i >= n * kDn / 4) break;
+            qs[i / (kDn / 4)][i % (kDn / 4)] = pq[u];
+            ks[i / (kDn / 4)][i % (kDn / 4)] = pk[u];
         }
-        for (uint i = t; i < n * 64; i += 256) vs[i / 64][i % 64] = qkv[(ulong)(r0 + i / 64) * p.channels + 2 * p.hk * kDn + h * kDn + tg.y * 64 + i % 64];
+        for (uint u = 0; u < 4; u++) {
+            const uint i = t + u * 256;
+            if (i >= n * 64) break;
+            vs[i / 64][i % 64] = pv[u];
+        }
         if (t < n) {
-            device const float *pr = proj + (ulong)(r0 + t) * p.stride;
-            const float av = pr[p.a_off + h] + dtb;
+            const float av = pa + dtb;
             gs[t] = exp(A * (max(av, 0.0f) + log(1.0f + exp(-fabs(av)))));
-            bs[t] = sigmoid(pr[p.b_off + h]);
+            bs[t] = sigmoid(pb);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (r0 + B < p.rows) fetch(r0 + B);
         for (uint j = 0; j < n; j++) {
             const uint r = r0 + j;
             const float g = gs[j], v = vs[j][col % 64];
