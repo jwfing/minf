@@ -578,18 +578,22 @@ kernel void q4pf_dq(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
     }
 }
 
-// out[rows, n] = x W^T with x and W both half in device memory: 32 tokens by 128 weight rows per threadgroup over the whole K.
+// out[rows, n] = x W^T with x and W both half in device memory: TM tokens by TN weight rows per threadgroup over the whole K.
+template <int TM, int TN>
 kernel void q4pf_hmm(device half *wh [[buffer(0)]], device half *x [[buffer(1)]], device float *out [[buffer(2)]], constant Q4MmParams &p [[buffer(3)]],
                      uint2 tg [[threadgroup_position_in_grid]]) {
     using ext = dextents<int32_t, 2>;
-    const uint row0 = tg.x * 128, m0 = tg.y * 32;
+    const uint row0 = tg.x * TN, m0 = tg.y * TM;
     tensor<device half, ext, tensor_inline> A(x, ext(p.k, p.rows), array<int, 2>{1, int(p.k)});
     tensor<device half, ext, tensor_inline> B(wh, ext(p.k, p.n), array<int, 2>{1, int(p.k)});
     tensor<device float, ext, tensor_inline> C(out, ext(p.n, p.rows), array<int, 2>{1, int(p.n)});
-    constexpr auto desc = matmul2d_descriptor(32, 128, dynamic_length_v<int>, false, true, false);
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, true, false);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto a = A.slice(0, m0);
     auto b = B.slice(0, row0);
     auto c = C.slice(row0, m0);
     op.run(a, b, c);
 }
+#define HMM_SIG (device half *, device half *, device float *, constant Q4MmParams &, uint2)
+template [[host_name("q4pf_hmm")]] kernel void q4pf_hmm<32, 128> HMM_SIG;
+template [[host_name("q4pf_hmm_narrow")]] kernel void q4pf_hmm<128, 32> HMM_SIG;

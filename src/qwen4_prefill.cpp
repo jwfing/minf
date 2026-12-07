@@ -68,7 +68,11 @@ void Qwen4Gpu::pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows) {
     } else {
         gpu.dispatch("q4pf_dq", (m.rows * m.k / 32 + 255) / 256, 1, 256, {gpu.addr(*m.w), gpu.addr(*m.sb), pf_wh.addr}, &p, sizeof(p));
         gpu.barrier();
-        gpu.dispatch("q4pf_hmm", (m.rows + 127) / 128, (rows + 31) / 32, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
+        // Narrow matrices (the hyper-connection down projection) fill 32-row tiles better than 128-row ones.
+        if (m.rows < 512)
+            gpu.dispatch("q4pf_hmm_narrow", (m.rows + 31) / 32, (rows + 127) / 128, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
+        else
+            gpu.dispatch("q4pf_hmm", (m.rows + 127) / 128, (rows + 31) / 32, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
     }
     gpu.barrier();
 }
