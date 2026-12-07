@@ -101,14 +101,14 @@ Averages of 2 runs. ² Measured with `minf run --temp 0 -n 256 --dspark ... --sp
 
 ### Qwen4-35B-A3B (2026-12-06)
 
-`bench/e2e_chat.py --long-words 1200 --runs 3` (greedy, `--effort off`, 256 tokens; the long prompt is 1674 tokens). mINF: `minf serve --cache-gb 0`. oMLX 0.8.5 with `--no-cache`, plain decode (no MTP); its numbers are from an earlier session the same day.
+`bench/e2e_chat.py --long-words 1200 --runs 3` (greedy, `--effort off`, 256 tokens; the long prompt is 1674 tokens), both engines measured back to back in one session. mINF: `minf serve --cache-gb 0`. oMLX 0.8.5 with `--no-cache`, plain decode (no MTP).
 
-| Engine | Weights | Short decode (tok/s) | Long decode (tok/s) | Long TTFT (s) |
-|---|---|---|---|---|
-| mINF | mtw, MLX 4-bit relaid | 101.7–103.0 | 99.5 | 0.696 |
-| oMLX 0.8.5 | MLX, bf16 activations | 96.6 | 97.9–101.1 | 0.625 |
+| Engine | Weights | Short decode (tok/s) | Long decode (tok/s) | Short TTFT (s) | Long TTFT (s) |
+|---|---|---|---|---|---|
+| mINF | mtw, MLX 4-bit relaid | 96.9–102.8 | 99.2–99.4 | 0.083–0.084 | 0.694–0.696 |
+| oMLX 0.8.5 | MLX, bf16 activations | 97.1–98.0 | 95.3–96.2 | 0.121–0.122 | 0.626–0.634 |
 
-- Decode matches or beats oMLX. Long-prompt TTFT is 11% behind. Short-prompt (51 tokens) TTFT is 0.083 s; mINF takes the first greedy token from the prefill's last row.
+- Decode matches or beats oMLX (3–4% faster on the long prompt) and short-prompt TTFT is 32% lower; long-prompt TTFT is 10% behind. mINF takes the first greedy token from the prefill's last row. The first long request after start-up is slower (0.93 s) and is left out.
 - `minf bench -p 1674`: pp1673 2465 tok/s (0.68 s). The GPU time splits into dense GEMMs at about the `matmul2d` peak (230 ms), routed-expert GEMMs (235 ms, about 14 TFLOPS), the DeltaNet scan (60 ms), and memory-bound hyper-connection and norm kernels.
 
 ### Caveats
