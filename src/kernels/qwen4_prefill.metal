@@ -1,0 +1,431 @@
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "qwen4.h"
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// Batched Qwen4 prefill: row r of every [rows, ...] buffer is one prompt token; streams are [rows, hc, h].
+struct PfParams {
+    uint rows, h, hc, lowrank, dn_stride, top_k, experts;
+    float eps;
+};
+
+kernel void q4pf_tile(device const float *emb [[buffer(0)]], device float *st [[buffer(1)]], constant PfParams &p [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.h) return;
+    for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] = emb[(ulong)r * p.h + i];
+}
+
+// Per-stream RMS norm of the streams times the hyper-connection norm weight, in fp32 and as half GEMM input; one threadgroup per (stream, row).
+kernel void q4pf_hc_norm(device const float *st [[buffer(0)]], device const float *nw [[buffer(1)]], device float *out [[buffer(2)]],
+                         device half *out_h [[buffer(3)]], constant PfParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                         uint2 tpg [[threads_per_threadgroup]]) {
+    threadgroup float red[32];
+    const uint tn = tpg.x;
+    const ulong o = ((ulong)tg.y * p.hc + tg.x) * p.h;
+    float ss = 0;
+    for (uint i = t; i < p.h; i += tn) ss += st[o + i] * st[o + i];
+    const float inv = rsqrt(tg_sum(ss, red, t, tn) / float(p.h) + p.eps);
+    for (uint i = t; i < p.h; i += tn) {
+        const float v = st[o + i] * inv * nw[tg.x * p.h + i];
+        out[o + i] = v;
+        out_h[o + i] = half(v);
+    }
+}
+
+// act = silu(down / hc) in half for the low-rank part, inject = 2 sigmoid(down / hc) for the rows after it; one threadgroup per row.
+kernel void q4pf_hc_act(device const float *dn [[buffer(0)]], device half *act [[buffer(1)]], device float *inj [[buffer(2)]],
+                        constant PfParams &p [[buffer(3)]], uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                        uint tn [[threads_per_threadgroup]]) {
+    device const float *d = dn + (ulong)r * p.dn_stride;
+    for (uint i = t; i < p.lowrank; i += tn) act[(ulong)r * p.lowrank + i] = half(silu(d[i] / float(p.hc)));
+    if (t < p.hc) inj[r * 4 + t] = 2.0f * sigmoid(d[p.lowrank + t] / float(p.hc));
+}
+
+kernel void q4pf_hc_mix(device const float *up [[buffer(0)]], device const float *normed [[buffer(1)]], device float *mixed [[buffer(2)]],
+                        device half *mixed_h [[buffer(3)]], constant PfParams &p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.h) return;
+    float acc = 0;
+    for (uint s = 0; s < p.hc; s++) {
+        const ulong o = ((ulong)r * p.hc + s) * p.h + i;
+        acc += sigmoid(up[o]) * normed[o];
+    }
+    mixed[(ulong)r * p.h + i] = acc / float(p.hc);
+    mixed_h[(ulong)r * p.h + i] = half(acc / float(p.hc));
+}
+
+kernel void q4pf_inject(device const float *y [[buffer(0)]], device const float *inj [[buffer(1)]], device float *st [[buffer(2)]],
+                        constant PfParams &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.h) return;
+    const float v = y[(ulong)r * p.h + i];
+    for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
+}
+
+// Weighted routed expert outputs (in rank order) plus the gated shared expert, injected into every stream.
+kernel void q4pf_moe_combine(device const float *part [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
+                             device const float *sg [[buffer(3)]], device const float *inj [[buffer(4)]], device float *st [[buffer(5)]],
+                             constant PfParams &p [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.h) return;
+    float v = 0;
+    for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * part[((ulong)r * p.top_k + k) * p.h + i];
+    v += sigmoid(sg[r]) * sd[(ulong)r * p.h + i];
+    for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
+}
+
+// Router logits [rows, experts] from BF16 weights in fp32: each SIMD group takes 4 experts by 8 rows.
+kernel void q4pf_router(device const bfloat4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                        constant PfParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint e0 = (tg.x * nsg + sg) * 4, r0 = tg.y * 8, k4 = p.h / 4;
+    if (e0 >= p.experts) return;
+    float acc[4][8] = {{0}};
+    for (uint c = lane; c < k4; c += 32) {
+        float4 xv[8];
+        for (uint j = 0; j < 8; j++) xv[j] = x[(ulong)min(r0 + j, p.rows - 1) * k4 + c];
+        for (uint e = 0; e < 4; e++) {
+            const float4 wv = float4(w[(ulong)(e0 + e) * k4 + c]);
+            for (uint j = 0; j < 8; j++) acc[e][j] += dot(wv, xv[j]);
+        }
+    }
+    for (uint e = 0; e < 4; e++)
+        for (uint j = 0; j < 8; j++) {
+            const float v = simd_sum(acc[e][j]);
+            if (lane == e * 8 + j && r0 + j < p.rows) out[(ulong)(r0 + j) * p.experts + e0 + e] = v;
+        }
+}
+
+// Top-k routing per row, one SIMD group per row: ids and weights are [rows, top_k] in rank order.
+kernel void q4pf_route(device const float *logits [[buffer(0)]], device uint *ids [[buffer(1)]], device float *wts [[buffer(2)]],
+                       constant PfParams &p [[buffer(3)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint r = tg * nsg + sg;
+    if (r >= p.rows) return;
+    uint sel = 0;
+    float wt = 0;
+    route_topk(logits + (ulong)r * p.experts, p.experts, p.top_k, lane, sel, wt);
+    if (lane < p.top_k) ids[r * p.top_k + lane] = sel, wts[r * p.top_k + lane] = wt;
+}
+
+struct Q4MoeMmParams {
+    uint rows, k, expert_rows;
+};
+
+// Expert GEMM over up to M gathered tokens with weights dequantized to half: GATE writes SwiGLU of gate and up to ag, else down rows to part.
+template <bool GATE, int M>
+inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device const uint *list, uint e, uint e0, uint n, device half *xg,
+                      device half *ag, device float *part, constant Q4MoeMmParams &p, uint row0, uint t, threadgroup half *ws) {
+    using ext = dextents<int32_t, 2>;
+    constexpr uint NW = GATE ? 2 : 1;
+    const uint words4 = p.k / 32, groups = p.k / 64;
+    tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(e0 + M)), array<int, 2>{1, int(p.k)});
+    tensor<threadgroup half, ext, tensor_inline> W0(ws, ext(64, 64), array<int, 2>{1, 64});
+    tensor<threadgroup half, ext, tensor_inline> W1(ws + 64 * 64, ext(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = A.slice(0, e0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W0), float>();
+    auto acc_u = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W0), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0, acc_u[i] = 0;
+    for (uint k0 = 0; k0 < p.k; k0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = t; i < 128 * NW; i += 128) {
+            const uint r = i / 2, hpart = i % 2;
+            const ulong wrow = (ulong)e * p.expert_rows + (r < 64 ? row0 + r : p.rows + row0 + r - 64);
+            const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
+            const float2 s = float2(sb[wrow * groups + k0 / 64]);
+            threadgroup half *dst = ws + r * 64 + hpart * 32;
+            for (uint j = 0; j < 4; j++) {
+                const uint v = q[j] ^ 0x88888888u;
+                for (uint b = 0; b < 8; b++) dst[j * 8 + b] = half(s.x * float((v >> (4 * b)) & 15) + s.y);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ak = A.slice(k0, e0);
+        op.run(ak, W0, acc);
+        if (GATE) op.run(ak, W1, acc_u);
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint r = idx[0], tok = idx[1];
+        if (tok >= n) continue;
+        if (GATE) ag[(ulong)(e0 + tok) * p.rows + row0 + r] = half(silu(acc[i]) * acc_u[i]);
+        else part[(ulong)list[e0 + tok] * p.rows + row0 + r] = acc[i];
+    }
+}
+
+template <bool GATE>
+inline void q4_moe_mm_chunk(device const uint4 *w, device const bfloat2 *sb, device const uint *offs, device const uint *list, device const uint *chunks,
+                            device half *xg, device half *ag, device float *part, constant Q4MoeMmParams &p, uint2 tg, uint t, threadgroup half *ws) {
+    if (tg.y >= chunks[0]) return;
+    const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], n = min(64u, offs[e + 1] - e0), row0 = tg.x * 64;
+    if (n <= 16) q4_moe_mm<GATE, 16>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+    else if (n <= 32) q4_moe_mm<GATE, 32>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+    else q4_moe_mm<GATE, 64>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
+}
+
+kernel void q4pf_moe_gate_up(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const uint *offs [[buffer(2)]],
+                             device const uint *list [[buffer(3)]], device half *xg [[buffer(4)]], device half *ag [[buffer(5)]],
+                             device const uint *chunks [[buffer(6)]], constant Q4MoeMmParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                             uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[2 * 64 * 64];
+    q4_moe_mm_chunk<true>(w, sb, offs, list, chunks, xg, ag, nullptr, p, tg, t, ws);
+}
+
+kernel void q4pf_moe_down(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const uint *offs [[buffer(2)]],
+                          device const uint *list [[buffer(3)]], device half *ag [[buffer(4)]], device float *part [[buffer(5)]],
+                          device const uint *chunks [[buffer(6)]], constant Q4MoeMmParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                          uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[64 * 64];
+    q4_moe_mm_chunk<false>(w, sb, offs, list, chunks, nullptr, ag, part, p, tg, t, ws);
+}
+
+struct Q4MmParams {
+    uint rows, n, k, stride, swiglu;
+};
+
+// Rows of x (stride apart, SwiGLU of the two halves when swiglu) as half, [rows, k].
+kernel void q4pf_half(device const float *x [[buffer(0)]], device half *y [[buffer(1)]], constant Q4MmParams &p [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.k) return;
+    device const float *xr = x + (ulong)r * p.stride;
+    y[(ulong)r * p.k + i] = half(p.swiglu ? silu(xr[i]) * xr[p.k + i] : xr[i]);
+}
+
+// out[rows, n] = x W^T for half x and MLX 4-bit W, 64 weight rows per threadgroup dequantized to half in threadgroup memory.
+template <int M>
+inline void q4_mm(device const uint4 *w, device const bfloat2 *sb, device half *x, device float *out, constant Q4MmParams &p, uint row0, uint m0, uint t,
+                  threadgroup half *ws) {
+    using ext = dextents<int32_t, 2>;
+    const uint words4 = p.k / 32, groups = p.k / 64;
+    tensor<device half, ext, tensor_inline> A(x, ext(p.k, int(m0 + M)), array<int, 2>{1, int(p.k)});
+    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = A.slice(0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0;
+    const uint r = t / 2, hpart = t % 2;
+    const ulong wrow = min(row0 + r, p.n - 1);
+    for (uint k0 = 0; k0 < p.k; k0 += 64) {
+        const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
+        const float2 s = float2(sb[wrow * groups + k0 / 64]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup half *dst = ws + r * 64 + hpart * 32;
+        for (uint j = 0; j < 4; j++) {
+            const uint v = q[j] ^ 0x88888888u;
+            for (uint b = 0; b < 8; b++) dst[j * 8 + b] = half(s.x * float((v >> (4 * b)) & 15) + s.y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ak = A.slice(k0, m0);
+        op.run(ak, W, acc);
+    }
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint row = row0 + idx[0], tok = m0 + idx[1];
+        if (row < p.n && tok < p.rows) out[(ulong)tok * p.n + row] = acc[i];
+    }
+}
+
+kernel void q4pf_mm(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device half *x [[buffer(2)]], device float *out [[buffer(3)]],
+                    constant Q4MmParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[64 * 64];
+    const uint m0 = tg.y * 64, row0 = tg.x * 64, n = p.rows - m0;
+    if (n <= 16) q4_mm<16>(w, sb, x, out, p, row0, m0, t, ws);
+    else if (n <= 32) q4_mm<32>(w, sb, x, out, p, row0, m0, t, ws);
+    else q4_mm<64>(w, sb, x, out, p, row0, m0, t, ws);
+}
+
+struct PlePfParams {
+    ulong mults[4];
+    ulong sizes[32];
+    uint ngram, heads_per_ngram, eos, rows, h, hc, pos, taps, dilation, head, dim, ple_dim;
+    float eps;
+};
+
+// N-gram table rows [rows, 32] for every prompt token, then hist becomes the last ngram - 1 tokens; one threadgroup.
+kernel void q4pf_ple_rows(device const uint *tokens [[buffer(0)]], device uint *hist [[buffer(1)]], device ulong *rows [[buffer(2)]],
+                          constant PlePfParams &p [[buffer(3)]], uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]]) {
+    auto tok = [&](int j) { return j >= 0 ? tokens[j] : hist[int(p.ngram) - 1 + j]; };
+    for (uint r = t; r < p.rows; r += tn) {
+        uint prev = tokens[r];
+        ulong mixed = (ulong)prev * p.mults[0];
+        for (uint s = 1; s < p.ngram; s++) {
+            const uint v = s >= 2 && prev == p.eos ? p.eos : tok(int(r) - int(s));
+            mixed ^= (ulong)v * p.mults[s];
+            prev = v;
+            for (uint j = 0; j < p.heads_per_ngram; j++) {
+                const uint head = (s - 1) * p.heads_per_ngram + j;
+                rows[(ulong)r * 32 + head] = mixed % p.sizes[head];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (t != 0) return;
+    uint last[4];
+    for (uint i = 0; i + 1 < p.ngram; i++) last[i] = tok(int(p.rows) - int(p.ngram - 1) + int(i));
+    for (uint i = 0; i + 1 < p.ngram; i++) hist[i] = last[i];
+}
+
+kernel void q4pf_ple_embed(device const uint *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const ulong *rows [[buffer(2)]],
+                           device float *emb [[buffer(3)]], constant PlePfParams &p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x, r = gid.y;
+    if (i >= p.dim / 8) return;
+    const ulong row = rows[(ulong)r * 32 + p.head];
+    const uint v = w[row * (p.dim / 8) + i] ^ 0x88888888u;
+    const float2 s = float2(sb[row * (p.dim / 64) + i / 8]);
+    device float *out = emb + (ulong)r * p.ple_dim + p.head * p.dim + i * 8;
+    for (uint j = 0; j < 8; j++) out[j] = s.x * float((v >> (4 * j)) & 15) + s.y;
+}
+
+// Key-query gate of the PLE value for one (stream, row): gated value and its conv-normalized form.
+kernel void q4pf_ple_gate(device const float *st [[buffer(0)]], device const float *kv [[buffer(1)]], device const float *norm_key [[buffer(2)]],
+                          device const float *norm_query [[buffer(3)]], device const float *norm_conv [[buffer(4)]], device float *gated [[buffer(5)]],
+                          device float *gn [[buffer(6)]], constant PlePfParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                          uint t [[thread_index_in_threadgroup]], uint2 tpg [[threads_per_threadgroup]]) {
+    threadgroup float red[32];
+    const uint tn = tpg.x, s = tg.x, r = tg.y, H = p.h, N = H * p.hc;
+    device const float *row = kv + (ulong)r * (N + H), *key = row + (ulong)s * H, *value = row + N;
+    device const float *x = st + (ulong)r * N + (ulong)s * H;
+    float kk = 0, xx = 0, vv = 0;
+    for (uint i = t; i < H; i += tn) kk += key[i] * key[i], xx += x[i] * x[i], vv += value[i] * value[i];
+    const float ik = rsqrt(tg_sum(kk, red, t, tn) / float(H) + p.eps), ix = rsqrt(tg_sum(xx, red, t, tn) / float(H) + p.eps);
+    const float vrms = tg_sum(vv, red, t, tn) / float(H);
+    float d = 0;
+    for (uint i = t; i < H; i += tn) d += key[i] * ik * norm_key[s * H + i] * x[i] * ix * norm_query[s * H + i];
+    float g = tg_sum(d, red, t, tn) / sqrt(float(H));
+    g = sqrt(max(fabs(g), 1e-6f)) * sign(g);
+    const float gate = sigmoid(g), ig = rsqrt(gate * gate * vrms + p.eps);
+    for (uint i = t; i < H; i += tn) {
+        const ulong o = (ulong)r * N + s * H + i;
+        const float v = gate * value[i];
+        gated[o] = v;
+        gn[o] = v * ig * norm_conv[s * H + i];
+    }
+}
+
+// Dilated causal conv over the conv-normalized values (earlier prompts come from the ring), added with the gated value to the streams.
+kernel void q4pf_ple_conv(device float *st [[buffer(0)]], device const float *gated [[buffer(1)]], device const float *gn [[buffer(2)]],
+                          device const float *cw [[buffer(3)]], device const float *ring [[buffer(4)]], constant PlePfParams &p [[buffer(5)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    const uint ch = gid.x, r = gid.y, N = p.h * p.hc, R = (p.taps - 1) * p.dilation;
+    if (ch >= N) return;
+    float acc = cw[ch * p.taps + p.taps - 1] * gn[(ulong)r * N + ch];
+    for (uint k = 0; k + 1 < p.taps; k++) {
+        const int j = int(r) - int((p.taps - 1 - k) * p.dilation);
+        acc += cw[ch * p.taps + k] * (j >= 0 ? gn[(ulong)j * N + ch] : ring[(ulong)((p.pos + r + k * p.dilation) % R) * N + ch]);
+    }
+    st[(ulong)r * N + ch] += gated[(ulong)r * N + ch] + silu(acc);
+}
+
+kernel void q4pf_ple_ring(device const float *gn [[buffer(0)]], device float *ring [[buffer(1)]], constant PlePfParams &p [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    const uint ch = gid.x, N = p.h * p.hc, R = (p.taps - 1) * p.dilation, m = min(p.rows, R);
+    if (ch >= N || gid.y >= m) return;
+    const uint r = p.rows - m + gid.y;
+    ring[(ulong)((p.pos + r) % R) * N + ch] = gn[(ulong)r * N + ch];
+}
+
+struct DnPfParams {
+    uint rows, stride, channels, hk, hv, z_off, b_off, a_off;
+    float eps;
+};
+
+constant constexpr uint kDn = 128;
+
+// Causal conv and SiLU of the DeltaNet q, k, v channels for one (128-channel head block, row); q and k heads are L2-normalized (q also by 1/sqrt(dk)).
+kernel void q4pf_dn_conv(device const float *proj [[buffer(0)]], device const float *cw [[buffer(1)]], device const float *conv_in [[buffer(2)]],
+                         device float *qkv [[buffer(3)]], constant DnPfParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    const uint ch = tg.x * kDn + t, r = tg.y;
+    float acc = cw[ch * 4 + 3] * proj[(ulong)r * p.stride + ch];
+    for (uint j = 1; j < 4; j++) {
+        const int src = int(r) - int(j);
+        acc += cw[ch * 4 + 3 - j] * (src >= 0 ? proj[(ulong)src * p.stride + ch] : conv_in[(3 + src) * p.channels + ch]);
+    }
+    float c = silu(acc);
+    if (tg.x < 2 * p.hk) {
+        const float ss = tg_sum(c * c, red, t, kDn);
+        c *= rsqrt(ss / float(kDn) + 1e-6f / float(kDn)) * (tg.x < p.hk ? 1.0f / float(kDn) : rsqrt(float(kDn)));
+    }
+    qkv[(ulong)r * p.channels + ch] = c;
+}
+
+// The last three conv inputs (earlier ones from conv_in) become the next conv state.
+kernel void q4pf_dn_conv_state(device const float *proj [[buffer(0)]], device const float *conv_in [[buffer(1)]], device float *conv_out [[buffer(2)]],
+                               constant DnPfParams &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint ch = gid.x, i = gid.y;
+    if (ch >= p.channels) return;
+    const int src = int(p.rows) - 3 + int(i);
+    conv_out[i * p.channels + ch] = src >= 0 ? proj[(ulong)src * p.stride + ch] : conv_in[(3 + src) * p.channels + ch];
+}
+
+// Gated delta rule over all rows for 32 value columns of one head: lane = column * 4 + quarter of the 128 key dims, reduced with SIMD shuffles.
+kernel void q4pf_dn_scan(device const float *proj [[buffer(0)]], device const float *qkv [[buffer(1)]], device const float *ssm_a [[buffer(2)]],
+                         device const float *dt_bias [[buffer(3)]], device const float *state_in [[buffer(4)]], device float *state_out [[buffer(5)]],
+                         device float *o [[buffer(6)]], constant DnPfParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint SEG = kDn / 4;
+    const uint h = tg.x, col = tg.y * 32 + sg * 8 + lane / 4, part = lane % 4, kh = h / (p.hv / p.hk);
+    const float A = ssm_a[h], dtb = dt_bias[h];
+    const ulong so = (ulong)h * kDn * kDn + (ulong)part * SEG * kDn + col;
+    float s[SEG];
+    for (uint i = 0; i < SEG; i++) s[i] = state_in[so + i * kDn];
+    for (uint r = 0; r < p.rows; r++) {
+        device const float *pr = proj + (ulong)r * p.stride;
+        device const float4 *qv = (device const float4 *)(qkv + (ulong)r * p.channels + kh * kDn + part * SEG);
+        device const float4 *kv = (device const float4 *)(qkv + (ulong)r * p.channels + (p.hk + kh) * kDn + part * SEG);
+        const float av = pr[p.a_off + h] + dtb;
+        const float g = exp(A * (max(av, 0.0f) + log(1.0f + exp(-fabs(av))))), beta = sigmoid(pr[p.b_off + h]);
+        const float v = qkv[(ulong)r * p.channels + 2 * p.hk * kDn + h * kDn + col];
+        float k[SEG], mem = 0;
+        for (uint i = 0; i < SEG / 4; i++) {
+            const float4 kk = kv[i];
+            k[4 * i] = kk.x, k[4 * i + 1] = kk.y, k[4 * i + 2] = kk.z, k[4 * i + 3] = kk.w;
+        }
+        for (uint i = 0; i < SEG; i++) {
+            s[i] *= g;
+            mem += s[i] * k[i];
+        }
+        mem += simd_shuffle_xor(mem, 1);
+        mem += simd_shuffle_xor(mem, 2);
+        const float delta = (v - mem) * beta;
+        float out = 0;
+        for (uint i = 0; i < SEG / 4; i++) {
+            const float4 q = qv[i];
+            for (uint j = 0; j < 4; j++) {
+                s[4 * i + j] += k[4 * i + j] * delta;
+                out += s[4 * i + j] * q[j];
+            }
+        }
+        out += simd_shuffle_xor(out, 1);
+        out += simd_shuffle_xor(out, 2);
+        if (part == 0) o[((ulong)r * p.hv + h) * kDn + col] = out;
+    }
+    for (uint i = 0; i < SEG; i++) state_out[so + i * kDn] = s[i];
+}
+
+// RMS norm of each head's output times the norm weight and sigmoid(z), as the half input of the output projection.
+kernel void q4pf_dn_out(device const float *o [[buffer(0)]], device const float *proj [[buffer(1)]], device const float *gnorm [[buffer(2)]],
+                        device half *y [[buffer(3)]], constant DnPfParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    const uint h = tg.x, r = tg.y;
+    const ulong i = ((ulong)r * p.hv + h) * kDn + t;
+    const float v = o[i], ss = tg_sum(v * v, red, t, kDn);
+    y[i] = half(v * rsqrt(ss / float(kDn) + p.eps) * gnorm[t] * sigmoid(proj[(ulong)r * p.stride + p.z_off + h * kDn + t]));
+}

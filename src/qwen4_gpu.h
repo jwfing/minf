@@ -38,12 +38,15 @@ struct Qwen4Gpu {
     QMat embed, lm_head;
     GpuBuf streams, down, inv, mixed, proj, lin_y, q, part, att, gate, router, sel, sel_w, moe_h, ffn;
     GpuBuf ple_rows, emb, ple_kv, logits, tokens, seen, top;
+    // Batched prefill buffers, one row per prompt token of a chunk.
+    GpuBuf pf_tok, pf_st, pf_n, pf_up, pf_dn, pf_act, pf_inj, pf_mixed, pf_proj, pf_y, pf_q, pf_o, pf_a, pf_ffn, pf_sg, pf_sd;
+    GpuBuf pf_logits, pf_ids, pf_wts, pf_offs, pf_list, pf_chunks, pf_xg, pf_ag, pf_part, pf_rows;
     uint32_t pos = 0;
 
     Qwen4Gpu(const std::string &mtw_dir, uint32_t max_ctx);
     // Logits for the next token; layer_out gets the streams after the embedding and after each layer.
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
-    // Runs the tokens through the model without reading logits.
+    // Runs the tokens through the model without reading logits: batched in chunks when the GPU has tensor units, else token by token.
     void prefill(const int32_t *toks, uint32_t n);
     const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
@@ -61,4 +64,13 @@ private:
     void encode_layer(Layer &L, uint32_t slot);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_top(uint32_t k, float presence, float repetition);
+    void prefill_steps(const int32_t *toks, uint32_t n);
+    void alloc_prefill(uint32_t max_proj);
+    void pf_gemm(const QMat &m, uint64_t in, uint32_t in_stride, bool swiglu, uint64_t out, uint32_t rows);
+    // out = pf_a (half, [rows, m.k]) times m.
+    void pf_mm(const QMat &m, uint64_t out, uint32_t rows);
+    void pf_hyper(const HyperConn &hc, uint32_t rows);
+    void pf_ple(Layer &L, uint32_t p0, uint32_t rows);
+    void pf_moe(Layer &L, uint32_t rows);
+    void pf_layer(Layer &L, uint32_t p0, uint32_t rows);
 };

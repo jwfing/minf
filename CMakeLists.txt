@@ -30,7 +30,7 @@ function(add_metallib name std)
   endforeach()
   add_custom_command(OUTPUT ${out}
     COMMAND xcrun -sdk macosx metal -std=${std} -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET} -O3 ${srcs} -o ${out}
-    DEPENDS ${srcs} ${CMAKE_SOURCE_DIR}/src/kernels/conv.h ${CMAKE_SOURCE_DIR}/src/kernels/q4.h ${CMAKE_SOURCE_DIR}/src/quant_tables.h
+    DEPENDS ${srcs} ${CMAKE_SOURCE_DIR}/src/kernels/conv.h ${CMAKE_SOURCE_DIR}/src/kernels/q4.h ${CMAKE_SOURCE_DIR}/src/kernels/qwen4.h ${CMAKE_SOURCE_DIR}/src/quant_tables.h
     COMMENT "metallib ${name}")
   add_custom_target(${name}_metallib DEPENDS ${out})
 endfunction()
@@ -60,7 +60,7 @@ target_compile_definitions(dispatch_bench PRIVATE DISPATCH_METALLIB="${CMAKE_BIN
 target_link_libraries(dispatch_bench "-framework Metal" "-framework Foundation")
 
 add_executable(minf src/main.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/tokenizer.mm src/chat.cpp src/qwen_ref.cpp
-  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp src/qwen4_ref.cpp src/qwen4_gpu.cpp src/inkling_ref.cpp src/inkling_gpu.cpp src/dspark_gpu.cpp src/dspine_gpu.cpp src/server.cpp src/tune.cpp)
+  src/qwen_gpu.cpp src/gpu.mm src/sampler.cpp src/convert.cpp src/qwen4_ref.cpp src/qwen4_gpu.cpp src/qwen4_prefill.cpp src/inkling_ref.cpp src/inkling_gpu.cpp src/dspark_gpu.cpp src/dspine_gpu.cpp src/server.cpp src/tune.cpp)
 set_source_files_properties(src/tokenizer.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 add_dependencies(minf minf_metallib)
 target_link_libraries(minf "-framework Foundation" "-framework Accelerate" "-framework Metal" "-framework IOKit")
@@ -70,7 +70,7 @@ add_executable(qwen_dump tests/qwen_dump.cpp src/json.cpp src/weights.cpp src/de
 add_dependencies(qwen_dump minf_metallib)
 set_source_files_properties(src/gpu.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 target_link_libraries(qwen_dump "-framework Accelerate" "-framework Metal" "-framework Foundation" "-framework IOKit")
-add_executable(qwen4_dump tests/qwen4_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/qwen4_ref.cpp src/qwen4_gpu.cpp src/gpu.mm)
+add_executable(qwen4_dump tests/qwen4_dump.cpp src/json.cpp src/weights.cpp src/dequant.cpp src/qwen4_ref.cpp src/qwen4_gpu.cpp src/qwen4_prefill.cpp src/gpu.mm)
 add_dependencies(qwen4_dump minf_metallib)
 target_link_libraries(qwen4_dump "-framework Accelerate" "-framework Metal" "-framework Foundation" "-framework IOKit")
 add_executable(sampler_dump tests/sampler_dump.cpp src/json.cpp src/sampler.cpp)

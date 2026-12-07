@@ -1,4 +1,5 @@
 #include "qwen4_gpu.h"
+#include "qwen4_params.h"
 
 #include "log.h"
 
@@ -7,59 +8,11 @@
 #include <cstring>
 #include <unordered_map>
 
+using namespace qwen4_params;
+
 namespace {
 
 const uint32_t kChunk = 64, kTopGroups = 128, kTopMax = 32, kMaxSteps = 128, kHeadsPerGroup = 8, kHcDownRows = 4;
-
-struct GemvParams {
-    uint32_t rows, k;
-    float eps;
-};
-
-struct HcParams {
-    uint32_t h, hc;
-};
-
-struct HcGemvParams {
-    uint32_t rows, k, h, hc, lowrank;
-    float eps;
-};
-
-struct MoeFusedParams {
-    uint32_t experts, top_k, k, rows, h, hc, lowrank;
-};
-
-struct PleRowsParams {
-    uint64_t mults[4];
-    uint64_t sizes[32];
-    uint32_t ngram, heads_per_ngram, eos, slot;
-};
-
-struct PleParams {
-    uint32_t h, hc, pos, taps, dilation;
-    float eps;
-};
-
-struct DeltaNetParams {
-    uint32_t channels, hk, hv, z_off, b_off, a_off, tiled;
-    float eps;
-    uint32_t nb, stride, write_y, sigmoid_gate;
-};
-
-struct AttnParams {
-    uint32_t hq, hkv, rope_dims, pos, max_ctx, n_chunks;
-    float eps, theta, scale;
-    uint32_t stride, rows, group;
-};
-
-struct EmbedParams {
-    uint32_t k, slot;
-};
-
-struct SampleParams {
-    uint32_t vocab, k, groups, slot;
-    float presence, repetition;
-};
 
 }
 
@@ -174,6 +127,7 @@ Qwen4Gpu::Qwen4Gpu(const std::string &dir, uint32_t max_ctx_) : cfg(load_qwen4_c
             L.ple_hist = gpu.alloc_buffer(16);
         }
     }
+    if (gpu.device.tensor) alloc_prefill(max_proj);
     greedy_out.reserve(kMaxSteps);
     reset();
     gpu.check_budget("qwen4 gpu");
@@ -346,13 +300,10 @@ const float *Qwen4Gpu::forward(int32_t token, std::vector<float> *layer_out) {
     return (const float *)logits.cpu;
 }
 
-void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
+void Qwen4Gpu::prefill_steps(const int32_t *toks, uint32_t n) {
     for (uint32_t done = 0; done < n;) {
         const uint32_t m = std::min(n - done, kMaxSteps);
-        for (uint32_t i = 0; i < m; i++) {
-            if (toks[done + i] < 0 || toks[done + i] >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", toks[done + i]);
-            ((uint32_t *)tokens.cpu)[i] = (uint32_t)toks[done + i];
-        }
+        for (uint32_t i = 0; i < m; i++) ((uint32_t *)tokens.cpu)[i] = (uint32_t)toks[done + i];
         gpu.begin();
         for (uint32_t i = 0; i < m; i++) encode_step(i, nullptr);
         gpu.end_and_wait();

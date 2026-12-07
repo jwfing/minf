@@ -6,6 +6,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKEND = sys.argv[1] if len(sys.argv) > 1 else "ref"
+if BACKEND not in ("ref", "gpu", "prefill"):
+    raise SystemExit("usage: check_qwen4.py [ref|gpu|prefill]")
 MODEL = ROOT / ("models/qwen4-35b-a3b" if BACKEND == "ref" else "models/qwen4-35b-a3b-mtw")
 REF = ROOT / ".tmp/qwen4_ref.npz"
 TMP = ROOT / ".tmp"
@@ -16,6 +18,26 @@ ref = np.load(REF)
 ids, want_logits, want_hidden = ref["ids"], ref["logits"], ref["hidden"]
 S, V = want_logits.shape
 logits_path, streams_path = TMP / f"qwen4_{BACKEND}_logits.f32", TMP / f"qwen4_{BACKEND}_streams.f32"
+
+
+def last_logits(mode, prompt):
+    subprocess.run([str(ROOT / "build/qwen4_dump"), mode, str(MODEL), str(logits_path), str(streams_path)], input=" ".join(map(str, prompt)), text=True,
+                   check=True)
+    return np.fromfile(logits_path, dtype=np.float32)
+
+
+if BACKEND == "prefill":
+    # Batched prefill (one call, and split into two calls) before the first router near-tie at position 17, then the whole prompt's next token.
+    ok = True
+    for name, prompt, n in [("one call", ids[:16], 16), ("two calls", list(ids[:7]) + [-1] + list(ids[7:16]), 16), ("short", ids[:4], 4)]:
+        diff = np.abs(last_logits("prefill", prompt) - want_logits[n - 1]).max()
+        print(f"prefill {name}, {n} tokens: last logits max abs diff {diff:.4f}")
+        ok &= diff < 0.05
+    got = last_logits("prefill", ids)
+    print(f"prefill {S} tokens: argmax {got.argmax()} (reference {want_logits[-1].argmax()})")
+    ok &= got.argmax() == want_logits[-1].argmax()
+    print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 subprocess.run([str(ROOT / "build/qwen4_dump"), BACKEND, str(MODEL), str(logits_path), str(streams_path)],
                input=" ".join(map(str, ids)), text=True, check=True)
 got_logits = np.fromfile(logits_path, dtype=np.float32).reshape(S, V)
