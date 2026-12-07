@@ -77,26 +77,45 @@ kernel void q4pf_moe_combine(device const float *part [[buffer(0)]], device cons
     for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
 }
 
-// Router logits [rows, experts] from BF16 weights in fp32: each SIMD group takes 4 experts by 8 rows.
-kernel void q4pf_router(device const bfloat4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
-                        constant PfParams &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                        uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint e0 = (tg.x * nsg + sg) * 4, r0 = tg.y * 8, k4 = p.h / 4;
-    if (e0 >= p.experts) return;
-    float acc[4][8] = {{0}};
-    for (uint c = lane; c < k4; c += 32) {
-        float4 xv[8];
-        for (uint j = 0; j < 8; j++) xv[j] = x[(ulong)min(r0 + j, p.rows - 1) * k4 + c];
-        for (uint e = 0; e < 4; e++) {
-            const float4 wv = float4(w[(ulong)(e0 + e) * k4 + c]);
-            for (uint j = 0; j < 8; j++) acc[e][j] += dot(wv, xv[j]);
+// Router logits [rows, experts] = x W^T for half x and BF16 W (exact in half), 64 experts per threadgroup.
+template <int M>
+inline void router_mm(device const bfloat4 *w, device half *x, device float *out, constant PfParams &p, uint e0, uint m0, uint t, threadgroup half *ws) {
+    using ext = dextents<int32_t, 2>;
+    tensor<device half, ext, tensor_inline> A(x, ext(p.h, int(m0 + M)), array<int, 2>{1, int(p.h)});
+    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a0 = A.slice(0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0;
+    for (uint k0 = 0; k0 < p.h; k0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = t; i < 64 * 16; i += 128) {
+            const uint r = i / 16, c = i % 16;
+            ((threadgroup half4 *)ws)[r * 16 + c] = half4(float4(w[(ulong)min(e0 + r, p.experts - 1) * (p.h / 4) + k0 / 4 + c]));
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ak = A.slice(k0, m0);
+        op.run(ak, W, acc);
     }
-    for (uint e = 0; e < 4; e++)
-        for (uint j = 0; j < 8; j++) {
-            const float v = simd_sum(acc[e][j]);
-            if (lane == e * 8 + j && r0 + j < p.rows) out[(ulong)(r0 + j) * p.experts + e0 + e] = v;
-        }
+#pragma unroll
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint e = e0 + idx[0], tok = m0 + idx[1];
+        if (e < p.experts && tok < p.rows) out[(ulong)tok * p.experts + e] = acc[i];
+    }
+}
+
+kernel void q4pf_router(device const bfloat4 *w [[buffer(0)]], device half *x [[buffer(1)]], device float *out [[buffer(2)]], constant PfParams &p [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[64 * 64];
+    const uint m0 = tg.y * 64, e0 = tg.x * 64, n = p.rows - m0;
+    if (n <= 16) router_mm<16>(w, x, out, p, e0, m0, t, ws);
+    else if (n <= 32) router_mm<32>(w, x, out, p, e0, m0, t, ws);
+    else router_mm<64>(w, x, out, p, e0, m0, t, ws);
 }
 
 // Top-k routing per row, one SIMD group per row: ids and weights are [rows, top_k] in rank order.

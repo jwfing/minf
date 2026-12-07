@@ -117,7 +117,7 @@ void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows) {
     const Qwen4Config &c = cfg;
     const uint32_t H = (uint32_t)c.hidden, F = (uint32_t)c.moe_ffn, A = rows * (uint32_t)c.top_k, chunks = max_chunks(c, rows);
     PfParams pp{rows, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, 0, (uint32_t)c.top_k, (uint32_t)c.experts, c.eps};
-    gpu.dispatch("q4pf_router", ((uint32_t)c.experts + 7) / 8, (rows + 7) / 8, 64, {gpu.addr(*L.router), pf_mixed.addr, pf_logits.addr}, &pp, sizeof(pp));
+    gpu.dispatch("q4pf_router", ((uint32_t)c.experts + 63) / 64, (rows + 63) / 64, 128, {gpu.addr(*L.router), pf_a.addr, pf_logits.addr}, &pp, sizeof(pp));
     pf_mm(L.shared_gate_up, pf_ffn.addr, rows);
     pf_mm(L.shared_gate, pf_sg.addr, rows);
     gpu.dispatch("q4pf_route", (rows + 1) / 2, 1, 64, {pf_logits.addr, pf_ids.addr, pf_wts.addr}, &pp, sizeof(pp));
