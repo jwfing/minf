@@ -497,15 +497,15 @@ kernel void q4pf_dn_conv_state(device const float *proj [[buffer(0)]], device co
     conv_out[i * p.channels + ch] = src >= 0 ? proj[(ulong)src * p.stride + ch] : conv_in[(3 + src) * p.channels + ch];
 }
 
-// Gated delta rule for 32 value columns of one head (lane = column * 8 + eighth of the key dims), with q, k and gates staged per 16-row block.
+// Gated delta rule for 64 value columns of one head (lane = column * 4 + quarter of the key dims), with q, k and gates staged per 16-row block.
 kernel void q4pf_dn_scan(device const float *proj [[buffer(0)]], device const float *qkv [[buffer(1)]], device const float *ssm_a [[buffer(2)]],
                          device const float *dt_bias [[buffer(3)]], device const float *state_in [[buffer(4)]], device float *state_out [[buffer(5)]],
                          device float *o [[buffer(6)]], constant DnPfParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                          uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint SEG = kDn / 8, B = 16;
+    constexpr uint SEG = kDn / 4, B = 16;
     threadgroup float4 qs[B][kDn / 4], ks[B][kDn / 4];
-    threadgroup float gs[B], bs[B], vs[B][32];
-    const uint h = tg.x, col = tg.y * 32 + sg * 4 + lane / 8, part = lane % 8, kh = h / (p.hv / p.hk);
+    threadgroup float gs[B], bs[B], vs[B][64];
+    const uint h = tg.x, col = tg.y * 64 + sg * 8 + lane / 4, part = lane % 4, kh = h / (p.hv / p.hk);
     const float A = ssm_a[h], dtb = dt_bias[h];
     const ulong so = (ulong)h * kDn * kDn + (ulong)part * SEG * kDn + col;
     float s[SEG];
@@ -518,7 +518,7 @@ kernel void q4pf_dn_scan(device const float *proj [[buffer(0)]], device const fl
             qs[i / (kDn / 4)][i % (kDn / 4)] = row[kh * kDn / 4 + i % (kDn / 4)];
             ks[i / (kDn / 4)][i % (kDn / 4)] = row[(p.hk + kh) * kDn / 4 + i % (kDn / 4)];
         }
-        for (uint i = t; i < n * 32; i += 256) vs[i / 32][i % 32] = qkv[(ulong)(r0 + i / 32) * p.channels + 2 * p.hk * kDn + h * kDn + tg.y * 32 + i % 32];
+        for (uint i = t; i < n * 64; i += 256) vs[i / 64][i % 64] = qkv[(ulong)(r0 + i / 64) * p.channels + 2 * p.hk * kDn + h * kDn + tg.y * 64 + i % 64];
         if (t < n) {
             device const float *pr = proj + (ulong)(r0 + t) * p.stride;
             const float av = pr[p.a_off + h] + dtb;
@@ -528,32 +528,33 @@ kernel void q4pf_dn_scan(device const float *proj [[buffer(0)]], device const fl
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < n; j++) {
             const uint r = r0 + j;
-            const float g = gs[j], v = vs[j][col % 32];
-            float k[SEG], mem = 0;
+            const float g = gs[j], v = vs[j][col % 64];
+            float k[SEG], mem[2] = {0, 0};
             for (uint i = 0; i < SEG / 4; i++) {
                 const float4 kk = ks[j][part * SEG / 4 + i];
                 k[4 * i] = kk.x, k[4 * i + 1] = kk.y, k[4 * i + 2] = kk.z, k[4 * i + 3] = kk.w;
             }
+            // Two 16-dim partial sums per lane, combined pairwise: the summation order of 8 lanes of 16 dims.
             for (uint i = 0; i < SEG; i++) {
                 s[i] *= g;
-                mem += s[i] * k[i];
+                mem[i / 16] += s[i] * k[i];
             }
-            mem += simd_shuffle_xor(mem, 1);
-            mem += simd_shuffle_xor(mem, 2);
-            mem += simd_shuffle_xor(mem, 4);
-            const float delta = (v - mem) * bs[j];
-            float out = 0;
+            float m = mem[0] + mem[1];
+            m += simd_shuffle_xor(m, 1);
+            m += simd_shuffle_xor(m, 2);
+            const float delta = (v - m) * bs[j];
+            float out[2] = {0, 0};
             for (uint i = 0; i < SEG / 4; i++) {
                 const float4 q = qs[j][part * SEG / 4 + i];
                 for (uint c = 0; c < 4; c++) {
                     s[4 * i + c] += k[4 * i + c] * delta;
-                    out += s[4 * i + c] * q[c];
+                    out[i / 4] += s[4 * i + c] * q[c];
                 }
             }
-            out += simd_shuffle_xor(out, 1);
-            out += simd_shuffle_xor(out, 2);
-            out += simd_shuffle_xor(out, 4);
-            if (part == 0) o[((ulong)r * p.hv + h) * kDn + col] = out;
+            float ot = out[0] + out[1];
+            ot += simd_shuffle_xor(ot, 1);
+            ot += simd_shuffle_xor(ot, 2);
+            if (part == 0) o[((ulong)r * p.hv + h) * kDn + col] = ot;
         }
     }
     for (uint i = 0; i < SEG; i++) state_out[so + i * kDn] = s[i];

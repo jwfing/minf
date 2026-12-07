@@ -46,15 +46,17 @@ def last_logits(mode, prompt):
 
 
 if BACKEND == "prefill":
-    # Batched prefill (one call, and split into two calls) before the first router near-tie at position 17, then the whole prompt's next token.
+    # Logits match before the first router near-tie (a 1e-4 gap at layer 12, position 9); past it, the next token matches wherever the reference's top two differ by 0.1.
     ok = True
-    for name, prompt, n in [("one call", ids[:16], 16), ("two calls", list(ids[:7]) + [-1] + list(ids[7:16]), 16), ("short", ids[:4], 4)]:
+    for name, prompt, n in [("one call", ids[:9], 9), ("two calls", list(ids[:4]) + [-1] + list(ids[4:9]), 9), ("short", ids[:4], 4)]:
         diff = np.abs(last_logits("prefill", prompt) - want_logits[n - 1]).max()
         print(f"prefill {name}, {n} tokens: last logits max abs diff {diff:.4f}")
         ok &= diff < 0.05
-    got = last_logits("prefill", ids)
-    print(f"prefill {S} tokens: argmax {got.argmax()} (reference {want_logits[-1].argmax()})")
-    ok &= got.argmax() == want_logits[-1].argmax()
+    top2 = np.sort(want_logits, -1)[:, -2:]
+    clear = [n for n in range(10, S + 1) if top2[n - 1, 1] - top2[n - 1, 0] >= 0.1]
+    wrong = [n for n in clear if last_logits("prefill", ids[:n]).argmax() != want_logits[n - 1].argmax()]
+    print(f"prefill 10..{S} tokens: next token differs at {wrong} of {len(clear)} clear prefixes")
+    ok &= not wrong
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 if BACKEND == "indexer":

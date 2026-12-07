@@ -203,7 +203,7 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const
         gpu.dispatch("q4pf_dn_conv", lin_c / 128, rows, 128, {pf_proj.addr, gpu.addr(*L.conv), L.conv_state[in].addr, pf_n.addr}, &dp, sizeof(dp));
         gpu.dispatch("q4pf_dn_conv_state", (lin_c + 255) / 256, 3, 256, {pf_proj.addr, L.conv_state[in].addr, L.conv_state[out].addr}, &dp, sizeof(dp));
         gpu.barrier();
-        gpu.dispatch("q4pf_dn_scan", c.lin_v_heads, 4, 256,
+        gpu.dispatch("q4pf_dn_scan", c.lin_v_heads, 2, 256,
                      {pf_proj.addr, pf_n.addr, gpu.addr(*L.ssm_a), gpu.addr(*L.dt_bias), L.ssm[in].addr, L.ssm[out].addr, pf_up.addr}, &dp, sizeof(dp));
         // The next layer's weights dequantize beside the sequential scan, which leaves the GPU underused.
         if (next && rows >= kDequantRows) pf_dequant(*next);
