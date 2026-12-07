@@ -364,7 +364,7 @@ void QwenGpu::encode_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t nb) {
             gpu.dispatch("attn_partial_mm", c.kv_heads, (p + nb - 1 + kChunk) / kChunk * ((nb * 6 + 15) / 16), 128,
                          {q.addr, L.kcache.addr, L.vcache.addr, part.addr}, &pp, sizeof(pp));
         if (!mm)
-            gpu.dispatch("attn_partial", c.kv_heads, (p + nb - 1 + kChunk) / kChunk * nb, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr}, &pp,
+            gpu.dispatch("attn_partial", c.kv_heads, (p + nb - 1 + kChunk) / kChunk * nb, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr, 0}, &pp,
                          sizeof(pp));
         gpu.barrier();
         for (uint32_t b = 0; b < nb; b++) {
@@ -737,7 +737,7 @@ void QwenGpu::encode_prefill_layer(Layer &L, uint64_t xa, uint32_t p, uint32_t r
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim,
                      {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr, L.vcache.addr}, &ap, sizeof(ap));
         gpu.barrier();
-        gpu.dispatch("attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr}, &ap,
+        gpu.dispatch("attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr, 0}, &ap,
                      sizeof(ap));
         gpu.barrier();
         gemm(L.proj_out, pf_y.addr, (uint32_t)(c.heads * c.head_dim), nullptr, false, xa, true, rows);

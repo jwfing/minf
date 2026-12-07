@@ -16,6 +16,13 @@ struct AttnParams {
     uint stride, rows, group;
 };
 
+// Qwen4 QSA selection row for a query that sees T tokens: [active, bitmap of 4-token blocks]; the incomplete last block is always visible.
+inline bool qsa_visible(device const uint *row, uint tok, uint T) {
+    return row[0] == 0 || tok >= T / 4 * 4 || ((row[1 + tok / 128] >> (tok / 4 % 32)) & 1);
+}
+
+inline uint qsa_words(uint max_ctx) { return 1 + (max_ctx / 4 + 31) / 32; }
+
 kernel void attn_prep(device const float *in [[buffer(0)]], device const float *q_norm [[buffer(1)]],
                       device const float *k_norm [[buffer(2)]], device float *q_out [[buffer(3)]],
                       device half *kcache [[buffer(4)]], device half *vcache [[buffer(5)]],
@@ -52,17 +59,18 @@ kernel void attn_prep(device const float *in [[buffer(0)]], device const float *
     }
 }
 
-// One threadgroup per block of G query heads that share a kv head, for one context chunk of C tokens.
-template <uint G, uint C>
+// One threadgroup per block of G query heads that share a kv head, for one context chunk of C tokens; SEL masks tokens by QSA selection rows.
+template <uint G, uint C, bool SEL>
 kernel void attn_partial(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
-                         device const half *vcache [[buffer(2)]], device float *part [[buffer(3)]],
-                         constant AttnParams &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                         device const half *vcache [[buffer(2)]], device float *part [[buffer(3)]], device const uint *sel [[buffer(4)]],
+                         constant AttnParams &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sm[NSG][G], sl[NSG][G];
     threadgroup float so[NSG][G][HD];
     const uint nb = max(p.rows, 1u), b = tg.y % nb, h0 = tg.x * G, kvh = h0 / (p.hq / p.hkv), chunk = tg.y / nb, T = p.pos + b + 1;
     q += (ulong)b * p.hq * HD;
     part += (ulong)b * p.hq * p.n_chunks * (HD + 2);
+    sel += (ulong)b * qsa_words(p.max_ctx);
     const uint t0 = chunk * C, t1 = min(T, t0 + C);
     float qv[G][8];
     for (uint j = 0; j < G; j++)
@@ -85,11 +93,12 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
             float s[TB], mx = m[j];
             for (uint i = 0; i < TB; i++) {
                 const float4 a = float4(k[i][0]), b = float4(k[i][1]);
-                s[i] = t + i < t1 ? simd_sum(qv[j][0] * a.x + qv[j][1] * a.y + qv[j][2] * a.z + qv[j][3] * a.w + qv[j][4] * b.x + qv[j][5] * b.y +
+                s[i] = t + i < t1 && (!SEL || qsa_visible(sel, t + i, T)) ? simd_sum(qv[j][0] * a.x + qv[j][1] * a.y + qv[j][2] * a.z + qv[j][3] * a.w + qv[j][4] * b.x + qv[j][5] * b.y +
                                              qv[j][6] * b.z + qv[j][7] * b.w)
                                   : -INFINITY;
                 mx = max(mx, s[i]);
             }
+            if (mx == -INFINITY) continue;
             const float corr = exp(m[j] - mx);
             l[j] *= corr;
             for (uint d = 0; d < 8; d++) o[j][d] *= corr;
@@ -116,7 +125,7 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
         for (uint s = 0; s < NSG; s++) mm = max(mm, sm[s][j]);
         float ll = 0, acc[8] = {0};
         for (uint s = 0; s < NSG; s++) {
-            float c = exp(sm[s][j] - mm);
+            const float c = sm[s][j] == -INFINITY ? 0.0f : exp(sm[s][j] - mm);
             ll += sl[s][j] * c;
             for (uint d = 0; d < 8; d++) acc[d] += so[s][j][lane * 8 + d] * c;
         }
@@ -129,9 +138,9 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
     }
 }
 
-#define PARTIAL_SIG (device const float *, device const half *, device const half *, device float *, constant AttnParams &, uint2, uint, uint)
-template [[host_name("attn_partial")]] kernel void attn_partial<QPK, CHUNK> PARTIAL_SIG;
-template [[host_name("attn_partial_g4_c64")]] kernel void attn_partial<4, 64> PARTIAL_SIG;
+#define PARTIAL_SIG (device const float *, device const half *, device const half *, device float *, device const uint *, constant AttnParams &, uint2, uint, uint)
+template [[host_name("attn_partial")]] kernel void attn_partial<QPK, CHUNK, false> PARTIAL_SIG;
+template [[host_name("attn_partial_g4_c64")]] kernel void attn_partial<4, 64, true> PARTIAL_SIG;
 
 // Split-K decode attention for a batch of tokens: the 6 q heads of a kv head times nb tokens form a matrix (q in grouped layout), cut into BQ-row blocks.
 template <uint BQ>
@@ -233,9 +242,10 @@ kernel void attn_combine(device const float *part [[buffer(0)]], device const fl
 template [[host_name("attn_combine")]] kernel void attn_combine<CHUNK> COMBINE_SIG;
 template [[host_name("attn_combine_c64")]] kernel void attn_combine<64> COMBINE_SIG;
 
+template <bool SEL>
 kernel void attn_prefill(device float *q [[buffer(0)]], device half *kcache [[buffer(1)]], device half *vcache [[buffer(2)]],
-                         device const float *in [[buffer(3)]], device float *out [[buffer(4)]], constant AttnParams &p [[buffer(5)]],
-                         uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                         device const float *in [[buffer(3)]], device float *out [[buffer(4)]], device const uint *sel [[buffer(5)]],
+                         constant AttnParams &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     using ext = dextents<int32_t, 2>;
     constexpr uint BQ = 16, BK = 128, TPR = 128 / BQ, CPT = BK / TPR, SS = BK + 1, PS = BK + 8;
     threadgroup float ss[BQ * SS], ms[BQ], ls[BQ], cs[BQ];
@@ -271,7 +281,8 @@ kernel void attn_prefill(device float *q [[buffer(0)]], device half *kcache [[bu
             if (!sc.is_valid_element(i)) continue;
             const auto idx = sc.get_multidimensional_index(i);
             const uint c = idx[0], row = idx[1];
-            ss[row * SS + c] = row >= n || kb + c > pos_lo + row ? -INFINITY : sc[i] * p.scale;
+            const bool hide = row >= n || kb + c > pos_lo + row || (SEL && !qsa_visible(sel + (ulong)(t0 + row) * qsa_words(p.max_ctx), kb + c, pos_lo + row + 1));
+            ss[row * SS + c] = hide ? -INFINITY : sc[i] * p.scale;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
@@ -305,3 +316,7 @@ kernel void attn_prefill(device float *q [[buffer(0)]], device half *kcache [[bu
         out[((ulong)(t0 + row) * p.hq + h) * HD + col] = o[i] / ls[row] / (1.0f + exp(-g));
     }
 }
+
+#define PREFILL_SIG (device float *, device half *, device half *, device const float *, device float *, device const uint *, constant AttnParams &, uint2, uint)
+template [[host_name("attn_prefill")]] kernel void attn_prefill<false> PREFILL_SIG;
+template [[host_name("attn_prefill_sel")]] kernel void attn_prefill<true> PREFILL_SIG;

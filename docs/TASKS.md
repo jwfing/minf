@@ -163,15 +163,15 @@ Status: `[ ]` open, `[x]` done, `[!]` tried and not adopted or not achieved (rea
 
 ## M16 Qwen4-35B-A3B (MLX 4-bit, text only)
 
-Model: `qwen4_moe`, 40 layers (30 DeltaNet, 10 indexed attention), 4 hyper-connection streams, 256 experts top 8 plus a gated shared expert, PLE n-gram embeddings at layer index 1, QSA indexer (budget 2048 tokens). Reference: transformers `qwen4_exp`, run layer by layer on dequantized MLX weights.
+Model: `qwen4_moe`, 40 layers (30 DeltaNet, 10 indexed attention), 4 hyper-connection streams, 256 experts top 8 plus a gated shared expert, PLE n-gram embeddings at layer index 1, QSA indexer (budget 2048 tokens, 4-token blocks). Reference: transformers `qwen4_exp`, run layer by layer on dequantized MLX weights.
 
 - [x] T16.1 Reference logits: `tests/qwen4_reference.py` runs the transformers layers one at a time on the dequantized MLX weights and writes logits for fixed prompts.
 - [x] T16.2 Conversion: `minf convert` for `qwen4_moe` to mtw (xor8 4-bit, fused projections, experts per layer, PLE tables, no vision tower).
 - [x] T16.3 CPU reference `Qwen4Ref` matching T16.1 logits, context up to the indexer budget (streams within 1.8e-6 relative, logits within 3e-4).
-- [ ] T16.4 GPU decode: hyper-connections, MoE router and expert GEMV, PLE, DeltaNet with sigmoid output gate, attention; greedy output identical to `Qwen4Ref`.
-- [ ] T16.5 QSA indexer for contexts past 2048 tokens.
-- [ ] T16.6 Batched prefill.
-- [ ] T16.7 `minf serve` and chat template.
+- [x] T16.4 GPU decode: hyper-connections, MoE router and expert GEMV, PLE, DeltaNet with sigmoid output gate, attention; argmax identical to the reference on the 38-token prompt (`tests/check_qwen4.py gpu`), 98 tok/s.
+- [x] T16.5 QSA indexer for contexts past 2048 tokens: pooled block keys per layer, per-query top blocks as a bitmap that masks decode and prefill attention; checked with a 16-token budget (`tests/check_qwen4.py indexer`).
+- [x] T16.6 Batched prefill: half-activation tensor-unit GEMMs, grouped expert GEMMs, staged DeltaNet scan (`tests/check_qwen4.py prefill`), 2065 tok/s at 1673 tokens.
+- [x] T16.7 `minf serve` and chat template.
 
 ## Later
 

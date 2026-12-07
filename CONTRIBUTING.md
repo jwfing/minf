@@ -51,6 +51,8 @@ Python checks (`.venv/bin/python tests/<script>`):
 - `check_dspark.py`: DSpark speculative output identical to per-token greedy (may differ at logit near-ties, see [docs/inkling.md](docs/inkling.md)).
 - `check_inkling_layers.py`: Inkling layers against transformers layer classes.
 - `check_qwen4.py ref`: `Qwen4Ref` streams and logits against `qwen4_reference.py` (transformers `qwen4_exp` layers, one at a time, on the dequantized MLX weights).
+- `check_qwen4.py gpu|prefill`: Qwen4 GPU decode and batched prefill against the same reference (may differ after router near-ties).
+- `check_qwen4.py indexer`: the QSA indexer on a copy of the model with a 16-token budget, decode and prefill against the reference.
 - `check_inkling.py`: Inkling end to end against llama.cpp on the same GGUF.
 - `check_inkling_mtw.py`, `check_inkling_formats.py`, `check_inkling_dequant.py`: Inkling conversion and expert dequantization.
 - `check_tokenizer.py qwen|inkling`: tokenizer and chat templates (including tools) against transformers.

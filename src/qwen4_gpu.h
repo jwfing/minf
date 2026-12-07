@@ -25,12 +25,13 @@ struct Qwen4Gpu {
         HyperConn attn_hc, mlp_hc;
         QMat proj_in, proj_out;
         const Tensor *conv = nullptr, *ssm_a = nullptr, *dt_bias = nullptr, *gnorm = nullptr;
-        const Tensor *q_norm = nullptr, *k_norm = nullptr, *router = nullptr;
+        const Tensor *q_norm = nullptr, *k_norm = nullptr, *idx_q_norm = nullptr, *idx_k_norm = nullptr, *router = nullptr;
         QMat experts_gate_up, experts_down, shared_gate_up, shared_down, shared_gate;
         std::vector<QMat> ple_tables;
         QMat ple_kv;
         const Tensor *ple_norm_key = nullptr, *ple_norm_query = nullptr, *ple_norm_conv = nullptr, *ple_conv = nullptr;
-        GpuBuf conv_state[2], ssm[2], kcache, vcache, ple_ring, ple_hist;
+        // idx_raw: each position's raw indexer key; idx_blk: pooled, normed and roped key of each complete 4-token block.
+        GpuBuf conv_state[2], ssm[2], kcache, vcache, idx_raw, idx_blk, ple_ring, ple_hist;
         uint32_t cur = 0;
     };
     std::vector<Layer> layers;
@@ -38,6 +39,9 @@ struct Qwen4Gpu {
     QMat embed, lm_head;
     GpuBuf streams, down, inv, mixed, proj, lin_y, q, part, att, gate, router, sel, sel_w, moe_h, ffn;
     GpuBuf ple_rows, emb, ple_kv, logits, tokens, seen, top;
+    // QSA indexer queries, block scores and selection rows, for up to kPrefillRows query rows.
+    GpuBuf idx_q, idx_score, idx_sel;
+    static constexpr uint32_t kPrefillRows = 2048;
     // Batched prefill buffers, one row per prompt token of a chunk.
     GpuBuf pf_tok, pf_st, pf_n, pf_up, pf_dn, pf_act, pf_inj, pf_proj, pf_y, pf_q, pf_o, pf_a, pf_ffn, pf_sg, pf_sd;
     GpuBuf pf_logits, pf_ids, pf_wts, pf_offs, pf_list, pf_chunks, pf_xg, pf_ag, pf_part, pf_rows;
@@ -64,6 +68,8 @@ private:
     void encode_ple(Layer &L, uint32_t slot);
     void encode_moe(Layer &L);
     void encode_layer(Layer &L, uint32_t slot);
+    // Indexer keys and the QSA selection rows of rows queries from p0, whose attention projections are at proj.
+    void encode_indexer(Layer &L, uint64_t proj, uint32_t p0, uint32_t rows);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_top(uint32_t k, float presence, float repetition);
     void prefill_steps(const int32_t *toks, uint32_t n);

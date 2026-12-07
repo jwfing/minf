@@ -45,6 +45,11 @@ struct AttnParams {
     uint32_t stride, rows, group;
 };
 
+struct IdxParams {
+    uint32_t rows, pos, stride, q_off, heads, dim, rope_dims, max_ctx, ratio, top;
+    float eps, theta;
+};
+
 struct EmbedParams {
     uint32_t k, slot;
 };

@@ -10,7 +10,7 @@ using namespace qwen4_params;
 
 namespace {
 
-const uint32_t kPrefillRows = 2048, kGroupThreads = 1024, kMoeChunk = 64;
+const uint32_t kGroupThreads = 1024, kMoeChunk = 64;
 
 uint32_t max_chunks(const Qwen4Config &c, uint32_t rows) { return (rows * (uint32_t)c.top_k + kMoeChunk - 1) / kMoeChunk + (uint32_t)c.experts; }
 
@@ -168,8 +168,9 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows) {
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim, {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr,
                                                                           L.vcache.addr},
                      &ap, sizeof(ap));
-        gpu.barrier();
-        gpu.dispatch("attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr}, &ap, sizeof(ap));
+        encode_indexer(L, pf_proj.addr, p0, rows);
+        gpu.dispatch("attn_prefill_sel", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr, idx_sel.addr},
+                     &ap, sizeof(ap));
         gpu.barrier();
         pf_gemm(L.proj_out, pf_y.addr, (uint32_t)(c.heads * c.head_dim), false, pf_o.addr, rows);
     }

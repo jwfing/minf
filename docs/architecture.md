@@ -47,6 +47,9 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `src/sampler.h`, `src/sampler.cpp` | CPU sampler and speculative acceptance rule |
 | `src/qwen_ref.h`, `src/qwen_ref.cpp` | Qwen CPU fp32 reference (tests only) |
 | `src/qwen4_ref.h`, `src/qwen4_ref.cpp` | Qwen4-35B-A3B config, PLE n-gram hashing and CPU fp32 reference (tests only) |
+| `src/qwen4_gpu.h`, `src/qwen4_gpu.cpp` | `Qwen4Gpu`: Qwen4-35B-A3B decode, QSA indexer, greedy and sampled generation |
+| `src/qwen4_prefill.cpp` | `Qwen4Gpu` batched prefill on tensor units |
+| `src/qwen4_params.h` | Qwen4 kernel parameter structs shared with the host |
 | `src/qwen_gpu.h`, `src/qwen_gpu.cpp` | `QwenGpu`: decode, batched prefill, MTP speculative decoding, prompt cache |
 | `src/inkling_ref.h`, `src/inkling_ref.cpp` | `InklingRef`: Inkling CPU fp32 reference; reads native, GGUF or mtw |
 | `src/inkling_gpu.h`, `src/inkling_gpu.cpp` | `InklingGpu`: decode, batched prefill, `InkTune`, memory budget, prompt cache |
@@ -64,7 +67,7 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `gemm.metal` | Qwen prefill GEMM: int8 activations × 4-bit weights with `matmul2d`; `quant_act` |
 | `verify.metal` | Qwen batched verification: weights decoded to half, `matmul2d` over the full K |
 | `embed.metal` | Qwen 4-bit embedding lookup |
-| `attention.metal` | Qwen full attention: decode (partial + combine) and `matmul2d` prefill |
+| `attention.metal` | Qwen full attention: decode (partial + combine) and `matmul2d` prefill; Qwen4 variants masked by the QSA selection |
 | `deltanet.metal` | Qwen DeltaNet: fused convolution and recurrence |
 | `mtp.metal` | Qwen MTP head input preparation |
 | `sample.metal` | GPU top-k / argmax with penalties; log-sum-exp and draft confidence |
@@ -74,6 +77,9 @@ Generation is synchronous: encode, commit, wait, read back a few bytes. Greedy d
 | `moe.metal` | Inkling MoE: routing / top-8, NVFP4 / MXFP8 expert GEMV, grouped GEMV, `matmul2d` experts |
 | `dspark.metal` | DSpark draft: context mix, QKV + RoPE, attention, Markov head |
 | `dspine.metal` | DSpine draft: hidden-state capture, head norm + RoPE, sliding-window block attention, code bridge |
+| `qwen4.metal`, `qwen4.h` | Qwen4 decode: hyper-connections, PLE, GEMV with stream injection, routed and shared expert GEMV; shared sums and router top-k |
+| `qwen4_prefill.metal` | Qwen4 batched prefill: half-activation `matmul2d` GEMMs, fused hyper-connection mix, grouped expert GEMMs, staged DeltaNet scan |
+| `qwen4_indexer.metal` | Qwen4 QSA indexer: query prep, pooled block keys, block scores, per-query top-block bitmap |
 | `conv.h` | Shared short-convolution helper |
 
 Kernels are compiled ahead of time with `xcrun metal -std=metal4.1 -O3` into `build/minf.metallib` (`-mmacosx-version-min=26.0`). The binary has no runtime shader compilation; `minf_metallib()` loads the library from the directory of the resolved executable path. Host code targets `-mcpu=apple-m1` and macOS 26, so one build runs on every Apple Silicon Mac with Metal 4.
