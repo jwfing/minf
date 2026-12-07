@@ -105,11 +105,11 @@ Averages of 2 runs. ² Measured with `minf run --temp 0 -n 256 --dspark ... --sp
 
 | Engine | Weights | Short decode (tok/s) | Long decode (tok/s) | Long TTFT (s) |
 |---|---|---|---|---|
-| mINF | mtw, MLX 4-bit relaid | 102.3–103.3 | 99.8–99.9 | 0.713–0.715 |
+| mINF | mtw, MLX 4-bit relaid | 101.7–103.0 | 99.5 | 0.696 |
 | oMLX 0.8.5 | MLX, bf16 activations | 96.6 | 97.9–101.1 | 0.625 |
 
-- Decode matches or beats oMLX. Long-prompt TTFT is 14% behind.
-- `minf bench -p 1674`: pp1673 2454 tok/s (0.68 s). The GPU time splits into dense GEMMs at about the `matmul2d` peak (230 ms), routed-expert GEMMs (235 ms, about 14 TFLOPS), the DeltaNet scan (60 ms), and memory-bound hyper-connection and norm kernels.
+- Decode matches or beats oMLX. Long-prompt TTFT is 11% behind. Short-prompt (51 tokens) TTFT is 0.083 s; mINF takes the first greedy token from the prefill's last row.
+- `minf bench -p 1674`: pp1673 2465 tok/s (0.68 s). The GPU time splits into dense GEMMs at about the `matmul2d` peak (230 ms), routed-expert GEMMs (235 ms, about 14 TFLOPS), the DeltaNet scan (60 ms), and memory-bound hyper-connection and norm kernels.
 
 ### Caveats
 
