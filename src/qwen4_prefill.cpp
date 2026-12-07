@@ -143,12 +143,12 @@ void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows, const HyperConn *next) {
     gpu.barrier();
     pf_gemm(L.shared_down, pf_ffn.addr, 2 * F, true, pf_sd.addr, rows);
     Q4MoeMmParams gu{F, H, 2 * F};
-    gpu.dispatch("q4pf_moe_gate_up", F / 64, chunks, 128,
+    gpu.dispatch("q4pf_moe_gate_up", F / 32, chunks, 128,
                  {gpu.addr(*L.experts_gate_up.w), gpu.addr(*L.experts_gate_up.sb), pf_offs.addr, pf_list.addr, pf_xg.addr, pf_ag.addr, pf_chunks.addr}, &gu,
                  sizeof(gu));
     gpu.barrier();
     Q4MoeMmParams dn{H, F, H};
-    gpu.dispatch("q4pf_moe_down", H / 128, chunks, 128,
+    gpu.dispatch("q4pf_moe_down", H / 64, chunks, 128,
                  {gpu.addr(*L.experts_down.w), gpu.addr(*L.experts_down.sb), pf_offs.addr, pf_list.addr, pf_ag.addr, pf_part.addr, pf_chunks.addr}, &dn,
                  sizeof(dn));
     gpu.barrier();

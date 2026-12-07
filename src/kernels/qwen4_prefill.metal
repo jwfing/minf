@@ -175,8 +175,8 @@ inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device co
     using ext = dextents<int32_t, 2>;
     const uint words4 = p.k / 32, groups = p.k / 64;
     tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(e0 + M)), array<int, 2>{1, int(p.k)});
-    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 128), array<int, 2>{1, 64});
-    constexpr auto desc = matmul2d_descriptor(M, 128, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto a0 = A.slice(0, e0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
@@ -185,7 +185,7 @@ inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device co
         if (acc.is_valid_element(i)) acc[i] = 0;
     for (uint k0 = 0; k0 < p.k; k0 += 64) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = t; i < 256; i += 128) {
+        for (uint i = t; i < 128; i += 128) {
             const uint r = i / 2, hpart = i % 2;
             // With GATE, even tile rows are gate rows and odd ones the matching up rows.
             const ulong wrow = (ulong)e * p.expert_rows + (GATE ? (r % 2) * p.rows + row0 + r / 2 : row0 + r);
@@ -214,7 +214,7 @@ template <bool GATE>
 inline void q4_moe_mm_chunk(device const uint4 *w, device const bfloat2 *sb, device const uint *offs, device const uint *list, device const uint *chunks,
                             device half *xg, device half *ag, device float *part, constant Q4MoeMmParams &p, uint2 tg, uint t, threadgroup half *ws) {
     if (tg.y >= chunks[0]) return;
-    const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], n = min(64u, offs[e + 1] - e0), row0 = tg.x * (GATE ? 64 : 128);
+    const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], n = min(64u, offs[e + 1] - e0), row0 = tg.x * (GATE ? 32 : 64);
     if (n <= 16) q4_moe_mm<GATE, 16>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
     else if (n <= 32) q4_moe_mm<GATE, 32>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
     else q4_moe_mm<GATE, 64>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
@@ -224,7 +224,7 @@ kernel void q4pf_moe_gate_up(device const uint4 *w [[buffer(0)]], device const b
                              device const uint *list [[buffer(3)]], device half *xg [[buffer(4)]], device half *ag [[buffer(5)]],
                              device const uint *chunks [[buffer(6)]], constant Q4MoeMmParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                              uint t [[thread_index_in_threadgroup]]) {
-    threadgroup half ws[2 * 64 * 64];
+    threadgroup half ws[64 * 64];
     q4_moe_mm_chunk<true>(w, sb, offs, list, chunks, xg, ag, nullptr, p, tg, t, ws);
 }
 
@@ -232,7 +232,7 @@ kernel void q4pf_moe_down(device const uint4 *w [[buffer(0)]], device const bflo
                           device const uint *list [[buffer(3)]], device half *ag [[buffer(4)]], device float *part [[buffer(5)]],
                           device const uint *chunks [[buffer(6)]], constant Q4MoeMmParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                           uint t [[thread_index_in_threadgroup]]) {
-    threadgroup half ws[2 * 64 * 64];
+    threadgroup half ws[64 * 64];
     q4_moe_mm_chunk<false>(w, sb, offs, list, chunks, nullptr, ag, part, p, tg, t, ws);
 }
 
