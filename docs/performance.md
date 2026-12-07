@@ -99,6 +99,18 @@ Averages of 2 runs. ² Measured with `minf run --temp 0 -n 256 --dspark ... --sp
 - mINF is fastest on every column: 1.55× oMLX and 2.1× ollama on the short prompt without speculation, and 1.24× ollama and 1.49× oMLX on the long prompt with DSpark.
 - On the short prompt DSpark yields 1.88 tokens per step, which is slower than plain decode.
 
+### Qwen4-35B-A3B (2026-12-06)
+
+`bench/e2e_chat.py --long-words 1200 --runs 3` (greedy, `--effort off`, 256 tokens; the long prompt is 1674 tokens). mINF: `minf serve --cache-gb 0`. oMLX 0.8.5 with `--no-cache`, plain decode (no MTP); its numbers are from an earlier session the same day.
+
+| Engine | Weights | Short decode (tok/s) | Long decode (tok/s) | Long TTFT (s) |
+|---|---|---|---|---|
+| mINF | mtw, MLX 4-bit relaid | 102.3–103.3 | 99.8–99.9 | 0.713–0.715 |
+| oMLX 0.8.5 | MLX, bf16 activations | 96.6 | 97.9–101.1 | 0.625 |
+
+- Decode matches or beats oMLX. Long-prompt TTFT is 14% behind.
+- `minf bench -p 1674`: pp1673 2454 tok/s (0.68 s). The GPU time splits into dense GEMMs at about the `matmul2d` peak (230 ms), routed-expert GEMMs (235 ms, about 14 TFLOPS), the DeltaNet scan (60 ms), and memory-bound hyper-connection and norm kernels.
+
 ### Caveats
 
 - The weight formats differ (see the Weights column). Only speed is compared, not output quality.
