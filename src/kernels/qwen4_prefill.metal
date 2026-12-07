@@ -294,18 +294,20 @@ kernel void q4pf_mm(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
     else q4_mm<64>(w, sb, x, out, p, row0, m0, t, ws);
 }
 
-// mixed = mean over streams of sigmoid(act U^T) * normed in half; U has p.n = hc * h rows (p.stride = h), a threadgroup takes 16 columns of each stream.
-template <int M>
-inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device half *act, device const half *normed, device half *mixed, constant Q4MmParams &p,
-                      uint c0, uint m0, uint t, threadgroup half *ws, threadgroup float *res) {
+// mixed = mean over streams of sigmoid(act U^T) * normed (U: hc * h rows, p.stride = h), 16 columns of each stream per threadgroup; DEV reads wh.
+template <int M, bool DEV>
+inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device const half *wh, device half *act, device const half *normed, device half *mixed,
+                      constant Q4MmParams &p, uint c0, uint m0, uint t, threadgroup half *ws, threadgroup float *res) {
     using ext = dextents<int32_t, 2>;
     const uint words4 = p.k / 32, groups = p.k / 64, hc = p.n / p.stride;
     tensor<device half, ext, tensor_inline> A(act, ext(p.k, int(m0 + M)), array<int, 2>{1, int(p.k)});
     tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+    tensor<device half, ext, tensor_inline> B((device half *)wh, ext(p.k, p.n), array<int, 2>{1, int(p.k)});
     constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto a0 = A.slice(0, m0);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+    auto b0 = B.slice(0, c0 * hc);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), metal::conditional_t<DEV, decltype(b0), decltype(W)>, float>();
 #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0;
@@ -317,14 +319,18 @@ inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device ha
         for (uint s = 0; s < 4; s++) nv[u][s] = normed[(ulong)tok * p.n + min(s, hc - 1) * p.stride + c0 + e % 16];
     }
     for (uint k0 = 0; k0 < p.k; k0 += 64) {
-        const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
-        const float2 s = float2(sb[wrow * groups + k0 / 64]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup half *dst = ws + r * 64 + hpart * 32;
-        dq32(q, s, dst);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         auto ak = A.slice(k0, m0);
-        op.run(ak, W, acc);
+        if (DEV) {
+            auto bk = B.slice(k0, c0 * hc);
+            op.run(ak, bk, acc);
+        } else {
+            const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
+            const float2 s = float2(sb[wrow * groups + k0 / 64]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            dq32(q, s, ws + r * 64 + hpart * 32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            op.run(ak, W, acc);
+        }
     }
 #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -342,16 +348,21 @@ inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device ha
     }
 }
 
-kernel void q4pf_hc_up_mix(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device half *act [[buffer(2)]],
-                           device const half *normed [[buffer(3)]], device half *mixed [[buffer(4)]], constant Q4MmParams &p [[buffer(5)]],
-                           uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
-    threadgroup half ws[64 * 64];
+template <bool DEV>
+kernel void q4pf_hc_up_mix(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const half *wh [[buffer(2)]],
+                           device half *act [[buffer(3)]], device const half *normed [[buffer(4)]], device half *mixed [[buffer(5)]],
+                           constant Q4MmParams &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup half ws[DEV ? 1 : 64 * 64];
     threadgroup float res[64 * 64];
     const uint m0 = tg.y * 64, c0 = tg.x * 16, n = p.rows - m0;
-    if (n <= 16) hc_up_mix<16>(w, sb, act, normed, mixed, p, c0, m0, t, ws, res);
-    else if (n <= 32) hc_up_mix<32>(w, sb, act, normed, mixed, p, c0, m0, t, ws, res);
-    else hc_up_mix<64>(w, sb, act, normed, mixed, p, c0, m0, t, ws, res);
+    if (n <= 16) hc_up_mix<16, DEV>(w, sb, wh, act, normed, mixed, p, c0, m0, t, ws, res);
+    else if (n <= 32) hc_up_mix<32, DEV>(w, sb, wh, act, normed, mixed, p, c0, m0, t, ws, res);
+    else hc_up_mix<64, DEV>(w, sb, wh, act, normed, mixed, p, c0, m0, t, ws, res);
 }
+#define UP_MIX_SIG (device const uint4 *, device const bfloat2 *, device const half *, device half *, device const half *, device half *, \
+                    constant Q4MmParams &, uint2, uint)
+template [[host_name("q4pf_hc_up_mix")]] kernel void q4pf_hc_up_mix<false> UP_MIX_SIG;
+template [[host_name("q4pf_hc_up_mix_dev")]] kernel void q4pf_hc_up_mix<true> UP_MIX_SIG;
 
 // MoE input rows in rank order, gathered from the half activations.
 kernel void q4pf_gather(device const half4 *x [[buffer(0)]], device const uint *list [[buffer(1)]], device half4 *xg [[buffer(2)]], constant uint3 &p [[buffer(3)]],
@@ -559,7 +570,8 @@ kernel void q4pf_dn_out(device const float *o [[buffer(0)]], device const float 
     y[i] = half(v * rsqrt(ss / float(kDn) + p.eps) * gnorm[t] * sigmoid(proj[(ulong)r * p.stride + p.z_off + h * kDn + t]));
 }
 
-// Rows of MLX 4-bit W dequantized to half [n, k] for the device-memory GEMM; one thread per 32 weights.
+// MLX 4-bit W as half [n, k], one thread per 32 weights; PERM (p.stride = h) moves row s * h + j to (j / 16) * 16 * hc + s * 16 + j % 16.
+template <bool PERM>
 kernel void q4pf_dq(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device half *out [[buffer(2)]], constant Q4MmParams &p [[buffer(3)]],
                     uint i [[thread_position_in_grid]]) {
     const uint words4 = p.k / 32;
@@ -567,7 +579,8 @@ kernel void q4pf_dq(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
     const uint row = i / words4, c = i % words4;
     const float2 s = float2(sb[row * (p.k / 64) + c / 2]);
     const half2 sc = half2(half(s.x)), bi = half2(half(s.y));
-    device half *dst = out + (ulong)row * p.k + c * 32;
+    const uint orow = PERM ? row % p.stride / 16 * (16 * (p.n / p.stride)) + row / p.stride * 16 + row % 16 : row;
+    device half *dst = out + (ulong)orow * p.k + c * 32;
     const uint4 q = w[i];
     for (uint j = 0; j < 4; j++) {
         const uint v = q[j] ^ 0x88888888u;
@@ -577,6 +590,9 @@ kernel void q4pf_dq(device const uint4 *w [[buffer(0)]], device const bfloat2 *s
         *(device half4 *)(dst + j * 8 + 4) = half4(h[0].y, h[1].y, h[2].y, h[3].y);
     }
 }
+#define DQ_SIG (device const uint4 *, device const bfloat2 *, device half *, constant Q4MmParams &, uint)
+template [[host_name("q4pf_dq")]] kernel void q4pf_dq<false> DQ_SIG;
+template [[host_name("q4pf_dq_hc")]] kernel void q4pf_dq<true> DQ_SIG;
 
 // out[rows, n] = x W^T with x and W both half in device memory: TM tokens by TN weight rows per threadgroup over the whole K.
 template <int TM, int TN>

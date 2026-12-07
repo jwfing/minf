@@ -44,7 +44,8 @@ void Qwen4Gpu::alloc_prefill(uint32_t max_proj) {
     pf_list = gpu.alloc_buffer(A * 4);
     uint64_t wh = 0;
     for (const Layer &L : layers)
-        for (const QMat *m : {&L.proj_in, &L.proj_out, &L.shared_gate_up, &L.shared_gate, &L.shared_down, &L.attn_hc.down, &L.mlp_hc.down, &L.ple_kv})
+        for (const QMat *m : {&L.proj_in, &L.proj_out, &L.shared_gate_up, &L.shared_gate, &L.shared_down, &L.attn_hc.down, &L.mlp_hc.down, &L.attn_hc.up,
+                              &L.mlp_hc.up, &L.ple_kv})
             wh = std::max(wh, (uint64_t)m->rows * m->k);
     pf_wh = gpu.alloc_buffer(wh * 2);
     pf_chunks = gpu.alloc_buffer((1 + 2 * (uint64_t)max_chunks(c, kPrefillRows)) * 4);
@@ -89,7 +90,13 @@ void Qwen4Gpu::pf_hyper(const HyperConn &hc, uint32_t rows, bool normed) {
     gpu.dispatch("q4pf_hc_act", rows, 1, 256, {pf_dn.addr, pf_act.addr, pf_inj.addr}, &pp, sizeof(pp));
     gpu.barrier();
     Q4MmParams up{rows, hc.up.rows, hc.up.k, H, 0};
-    gpu.dispatch("q4pf_hc_up_mix", H / 16, (rows + 63) / 64, 128, {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), pf_act.addr, pf_n.addr, pf_a.addr}, &up, sizeof(up));
+    const bool dev = rows >= kDequantRows;
+    if (dev) {
+        gpu.dispatch("q4pf_dq_hc", (hc.up.rows * hc.up.k / 32 + 255) / 256, 1, 256, {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), pf_wh.addr}, &up, sizeof(up));
+        gpu.barrier();
+    }
+    gpu.dispatch(dev ? "q4pf_hc_up_mix_dev" : "q4pf_hc_up_mix", H / 16, (rows + 63) / 64, 128,
+                 {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), pf_wh.addr, pf_act.addr, pf_n.addr, pf_a.addr}, &up, sizeof(up));
     gpu.barrier();
 }
 
