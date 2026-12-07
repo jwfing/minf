@@ -54,8 +54,10 @@ struct Qwen4Gpu {
     Qwen4Gpu(const std::string &mtw_dir, uint32_t max_ctx);
     // Logits for the next token; layer_out gets the streams after the embedding and after each layer.
     const float *forward(int32_t token, std::vector<float> *layer_out = nullptr);
-    // Runs the tokens through the model without reading logits: batched in chunks when the GPU has tensor units, else token by token.
-    void prefill(const int32_t *toks, uint32_t n);
+    // Batched in chunks when the GPU has tensor units, else token by token; next_token leaves the greedy next token in tokens[1].
+    void prefill(const int32_t *toks, uint32_t n, bool next_token = false, float presence = 0.0f, float repetition = 1.0f);
+    // Prefills all n tokens and returns the greedy next token.
+    int32_t prefill_next(const int32_t *toks, uint32_t n, float presence, float repetition);
     const std::vector<int32_t> &greedy(int32_t token, uint32_t n, float presence, float repetition);
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
     void mark_seen(int32_t token);
@@ -76,6 +78,8 @@ private:
     bool encode_indexer(Layer &L, uint64_t proj, uint32_t p0, uint32_t rows);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_top(uint32_t k, float presence, float repetition);
+    // Greedy token from the logits into tokens[slot], marked as seen.
+    void encode_argmax(uint32_t slot, float presence, float repetition);
     void prefill_steps(const int32_t *toks, uint32_t n);
     void alloc_prefill(uint32_t max_proj);
     void pf_gemm(const QMat &m, uint64_t in, uint32_t in_stride, bool swiglu, uint64_t out, uint32_t rows);

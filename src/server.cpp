@@ -459,6 +459,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         e.ink->repetition = greedy ? sp.repetition_penalty : 1.0f;
         if (cached < head.size() && e.draft) e.draft->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
         else if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+    } else if (e.qwen4 && greedy) {
+        e.q4->reset();
+        pending.assign(1, e.q4->prefill_next(prompt.data(), (uint32_t)prompt.size(), sp.presence_penalty, sp.repetition_penalty));
     } else if (e.qwen4) {
         e.q4->reset();
         e.q4->prefill(head.data(), (uint32_t)head.size());

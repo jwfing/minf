@@ -328,6 +328,13 @@ void Qwen4Gpu::encode_top(uint32_t k, float presence, float repetition) {
     gpu.barrier();
 }
 
+void Qwen4Gpu::encode_argmax(uint32_t slot, float presence, float repetition) {
+    encode_top(1, presence, repetition);
+    SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, slot, presence, repetition};
+    gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
+    gpu.barrier();
+}
+
 const float *Qwen4Gpu::forward(int32_t token, std::vector<float> *layer_out) {
     if (token < 0 || token >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", token);
     ((uint32_t *)tokens.cpu)[0] = (uint32_t)token;
@@ -355,10 +362,7 @@ const std::vector<int32_t> &Qwen4Gpu::greedy(int32_t token, uint32_t n, float pr
     gpu.begin();
     for (uint32_t s = 0; s < n; s++) {
         encode_step(s, nullptr);
-        encode_top(1, presence, repetition);
-        SampleParams sp{(uint32_t)cfg.vocab, 1, kTopGroups, s + 1, presence, repetition};
-        gpu.dispatch("argmax_final", 1, 1, 32, {top.addr, tokens.addr, seen.addr}, &sp, sizeof(sp));
-        gpu.barrier();
+        encode_argmax(s + 1, presence, repetition);
     }
     gpu.end_and_wait();
     const uint32_t *t = (const uint32_t *)tokens.cpu;

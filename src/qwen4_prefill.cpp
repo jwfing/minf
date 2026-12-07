@@ -231,7 +231,17 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const
     pf_moe(L, rows, next && next->ple < 0 ? &next->attn_hc : nullptr);
 }
 
-void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
+int32_t Qwen4Gpu::prefill_next(const int32_t *toks, uint32_t n, float presence, float repetition) {
+    if (n == 0) MINF_FAIL("qwen4 gpu: empty prompt");
+    if (!pf_st.cpu) {
+        prefill(toks, n - 1);
+        return greedy(toks[n - 1], 1, presence, repetition)[0];
+    }
+    prefill(toks, n, true, presence, repetition);
+    return (int32_t)((const uint32_t *)tokens.cpu)[1];
+}
+
+void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n, bool next_token, float presence, float repetition) {
     for (uint32_t i = 0; i < n; i++)
         if (toks[i] < 0 || toks[i] >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", toks[i]);
     if (pos + n > max_ctx) MINF_FAIL("qwen4 gpu: context full (%u tokens)", max_ctx);
@@ -250,6 +260,16 @@ void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
         gpu.barrier();
         for (size_t i = 0; i < layers.size(); i++)
             pf_layer(layers[i], pos, rows, i > 0, i + 1 < layers.size() ? &layers[i + 1] : nullptr);
+        if (next_token && done + rows == n) {
+            // The last row's streams go through the decode path's output head, so the first generated token needs no decode step.
+            const uint32_t n4 = H * (uint32_t)cfg.hc / 4;
+            gpu.dispatch("ink_copy", (n4 + 255) / 256, 1, 256, {pf_st.addr + (uint64_t)(rows - 1) * n4 * 16, streams.addr}, &n4, sizeof(n4));
+            gpu.barrier();
+            encode_hyper(mix);
+            gemv("gemv_q4", lm_head, mixed.addr, logits.addr);
+            gpu.barrier();
+            encode_argmax(1, presence, repetition);
+        }
         gpu.end_and_wait();
         pos += rows;
         done += rows;
