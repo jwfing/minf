@@ -53,20 +53,20 @@ kernel void q4pf_hc_act(device const float *dn [[buffer(0)]], device half *act [
 }
 
 // Weighted routed expert outputs (in rank order) plus the gated shared expert, injected into every stream.
-kernel void q4pf_moe_combine(device const float *part [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
+kernel void q4pf_moe_combine(device const half *part [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
                              device const float *sg [[buffer(3)]], device const float *inj [[buffer(4)]], device float *st [[buffer(5)]],
                              constant PfParams &p [[buffer(6)]], uint2 gid [[thread_position_in_grid]]) {
     const uint i = gid.x, r = gid.y;
     if (i >= p.h) return;
     float v = 0;
-    for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * part[((ulong)r * p.top_k + k) * p.h + i];
+    for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * float(part[((ulong)r * p.top_k + k) * p.h + i]);
     v += sigmoid(sg[r]) * sd[(ulong)r * p.h + i];
     for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
 }
 
-// Inject y (COMBINE: weighted experts plus gated shared expert) into the 4 streams, then their RMS norm times nw as half; 256 threads per row.
+// Inject y (COMBINE: weighted half expert outputs plus gated shared expert) into the 4 streams, then their RMS norm times nw as half; 256 threads per row.
 template <bool COMBINE>
-kernel void q4pf_add_norm(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
+kernel void q4pf_add_norm(device const void *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
                           device const float *sg [[buffer(3)]], device const float *inj [[buffer(4)]], device float *st [[buffer(5)]],
                           device const float *nw [[buffer(6)]], device half *out_h [[buffer(7)]], constant PfParams &p [[buffer(8)]],
                           uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
@@ -79,9 +79,9 @@ kernel void q4pf_add_norm(device const float *y [[buffer(0)]], device const floa
         float v;
         if (COMBINE) {
             v = 0;
-            for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * y[((ulong)r * p.top_k + k) * p.h + i];
+            for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * float(((device const half *)y)[((ulong)r * p.top_k + k) * p.h + i]);
             v += sigmoid(sg[r]) * sd[(ulong)r * p.h + i];
-        } else v = y[(ulong)r * p.h + i];
+        } else v = ((device const float *)y)[(ulong)r * p.h + i];
         for (uint s = 0; s < 4; s++) {
             const ulong o = ((ulong)r * 4 + s) * p.h + i;
             x[j][s] = st[o] + in[s] * v;
@@ -106,7 +106,7 @@ kernel void q4pf_add_norm(device const float *y [[buffer(0)]], device const floa
     }
 }
 
-#define ADD_NORM_SIG (device const float *, device const float *, device const float *, device const float *, device const float *, device float *, \
+#define ADD_NORM_SIG (device const void *, device const float *, device const float *, device const float *, device const float *, device float *, \
                       device const float *, device half *, constant PfParams &, uint, uint)
 template [[host_name("q4pf_inject_norm")]] kernel void q4pf_add_norm<false> ADD_NORM_SIG;
 template [[host_name("q4pf_combine_norm")]] kernel void q4pf_add_norm<true> ADD_NORM_SIG;
@@ -171,7 +171,7 @@ struct Q4MoeMmParams {
 // Expert GEMM over up to M gathered tokens with weights dequantized to half: GATE writes SwiGLU of gate and up to ag, else down rows to part.
 template <bool GATE, int M>
 inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device const uint *list, uint e, uint e0, uint n, device half *xg,
-                      device half *ag, device float *part, constant Q4MoeMmParams &p, uint row0, uint t, threadgroup half *ws) {
+                      device half *ag, device half *part, constant Q4MoeMmParams &p, uint row0, uint t, threadgroup half *ws) {
     using ext = dextents<int32_t, 2>;
     const uint words4 = p.k / 32, groups = p.k / 64;
     tensor<device half, ext, tensor_inline> A(GATE ? xg : ag, ext(p.k, int(e0 + M)), array<int, 2>{1, int(p.k)});
@@ -206,13 +206,13 @@ inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device co
         if (tok >= n) continue;
         if (GATE) {
             if (r % 2 == 0) ag[(ulong)(e0 + tok) * p.rows + row0 + r / 2] = half(silu(acc[i]) * acc[i + 1]);
-        } else part[(ulong)list[e0 + tok] * p.rows + row0 + r] = acc[i];
+        } else part[(ulong)list[e0 + tok] * p.rows + row0 + r] = half(acc[i]);
     }
 }
 
 template <bool GATE>
 inline void q4_moe_mm_chunk(device const uint4 *w, device const bfloat2 *sb, device const uint *offs, device const uint *list, device const uint *chunks,
-                            device half *xg, device half *ag, device float *part, constant Q4MoeMmParams &p, uint2 tg, uint t, threadgroup half *ws) {
+                            device half *xg, device half *ag, device half *part, constant Q4MoeMmParams &p, uint2 tg, uint t, threadgroup half *ws) {
     if (tg.y >= chunks[0]) return;
     const uint e = chunks[1 + 2 * tg.y], e0 = chunks[2 + 2 * tg.y], n = min(64u, offs[e + 1] - e0), row0 = tg.x * (GATE ? 32 : 64);
     if (n <= 16) q4_moe_mm<GATE, 16>(w, sb, list, e, e0, n, xg, ag, part, p, row0, t, ws);
@@ -229,7 +229,7 @@ kernel void q4pf_moe_gate_up(device const uint4 *w [[buffer(0)]], device const b
 }
 
 kernel void q4pf_moe_down(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device const uint *offs [[buffer(2)]],
-                          device const uint *list [[buffer(3)]], device half *ag [[buffer(4)]], device float *part [[buffer(5)]],
+                          device const uint *list [[buffer(3)]], device half *ag [[buffer(4)]], device half *part [[buffer(5)]],
                           device const uint *chunks [[buffer(6)]], constant Q4MoeMmParams &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]],
                           uint t [[thread_index_in_threadgroup]]) {
     threadgroup half ws[64 * 64];

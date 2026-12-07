@@ -64,7 +64,7 @@ void Qwen4Gpu::alloc_prefill(uint32_t max_proj) {
     pf_chunks = gpu.alloc_buffer((1 + 2 * (uint64_t)max_chunks(c, kPrefillRows)) * 4);
     pf_xg = gpu.alloc_buffer(A * H * 2);
     pf_ag = gpu.alloc_buffer(A * c.moe_ffn * 2);
-    pf_part = gpu.alloc_buffer(A * H * 4);
+    pf_part = gpu.alloc_buffer(A * H * 2);
     pf_rows = gpu.alloc_buffer(P * 32 * 8);
 }
 
