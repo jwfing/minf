@@ -62,7 +62,8 @@ def main():
     run(a.url, a.model, "Hi", 16, a.effort, a.api_key)
     for name, prompt in [("short", SHORT), ("long", long_prompt(a.long_words))]:
         for i in range(a.runs):
-            r = run(a.url, a.model, prompt, a.max_tokens, a.effort, a.api_key)
+            # A distinct first line per request keeps a server's prefix cache from serving the prompt.
+            r = run(a.url, a.model, f"Request {time.time_ns()}.\n{prompt}", a.max_tokens, a.effort, a.api_key)
             print(json.dumps({"prompt": name, "run": i + 1, **r}), flush=True)
 
 

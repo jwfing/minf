@@ -39,7 +39,7 @@ struct Qwen4Gpu {
     GpuBuf streams, down, inv, mixed, proj, lin_y, q, part, att, gate, router, sel, sel_w, moe_h, ffn;
     GpuBuf ple_rows, emb, ple_kv, logits, tokens, seen, top;
     // Batched prefill buffers, one row per prompt token of a chunk.
-    GpuBuf pf_tok, pf_st, pf_n, pf_up, pf_dn, pf_act, pf_inj, pf_mixed, pf_proj, pf_y, pf_q, pf_o, pf_a, pf_ffn, pf_sg, pf_sd;
+    GpuBuf pf_tok, pf_st, pf_n, pf_up, pf_dn, pf_act, pf_inj, pf_proj, pf_y, pf_q, pf_o, pf_a, pf_ffn, pf_sg, pf_sd;
     GpuBuf pf_logits, pf_ids, pf_wts, pf_offs, pf_list, pf_chunks, pf_xg, pf_ag, pf_part, pf_rows;
     uint32_t pos = 0;
 
@@ -69,8 +69,8 @@ private:
     void prefill_steps(const int32_t *toks, uint32_t n);
     void alloc_prefill(uint32_t max_proj);
     void pf_gemm(const QMat &m, uint64_t in, uint32_t in_stride, bool swiglu, uint64_t out, uint32_t rows);
-    // out = pf_a (half, [rows, m.k]) times m.
-    void pf_mm(const QMat &m, uint64_t out, uint32_t rows);
+    // out = in (half, [rows, m.k]) times m.
+    void pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows);
     void pf_hyper(const HyperConn &hc, uint32_t rows);
     void pf_ple(Layer &L, uint32_t p0, uint32_t rows);
     void pf_moe(Layer &L, uint32_t rows);
