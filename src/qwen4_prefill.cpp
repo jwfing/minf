@@ -15,6 +15,10 @@ const uint32_t kGroupThreads = 1024, kMoeChunk = 64, kDequantRows = 512;
 
 uint32_t max_chunks(const Qwen4Config &c, uint32_t rows) { return (rows * (uint32_t)c.top_k + kMoeChunk - 1) / kMoeChunk + (uint32_t)c.experts; }
 
+template <typename L> std::vector<const Qwen4Gpu::QMat *> dense_mats(const L &l) {
+    return {&l.proj_in, &l.proj_out, &l.shared_gate_up, &l.shared_gate, &l.shared_down, &l.attn_hc.down, &l.mlp_hc.down, &l.attn_hc.up, &l.mlp_hc.up, &l.ple_kv};
+}
+
 }
 
 void Qwen4Gpu::alloc_prefill(uint32_t max_proj) {
@@ -43,11 +47,20 @@ void Qwen4Gpu::alloc_prefill(uint32_t max_proj) {
     pf_offs = gpu.alloc_buffer((c.experts + 1) * 4);
     pf_list = gpu.alloc_buffer(A * 4);
     uint64_t wh = 0;
-    for (const Layer &L : layers)
-        for (const QMat *m : {&L.proj_in, &L.proj_out, &L.shared_gate_up, &L.shared_gate, &L.shared_down, &L.attn_hc.down, &L.mlp_hc.down, &L.attn_hc.up,
-                              &L.mlp_hc.up, &L.ple_kv})
-            wh = std::max(wh, (uint64_t)m->rows * m->k);
-    pf_wh = gpu.alloc_buffer(wh * 2);
+    for (const Layer &L : layers) {
+        uint64_t sum = 0;
+        for (const QMat *m : dense_mats(L)) sum += (uint64_t)m->rows * m->k * 2;
+        wh = std::max(wh, sum);
+    }
+    pf_wh[0] = gpu.alloc_buffer(wh);
+    pf_wh[1] = gpu.alloc_buffer(wh);
+    for (size_t i = 0; i < layers.size(); i++) {
+        uint64_t at = pf_wh[i % 2].addr;
+        for (const QMat *m : dense_mats(layers[i])) {
+            pf_wh_at[m] = at;
+            at += (uint64_t)m->rows * m->k * 2;
+        }
+    }
     pf_chunks = gpu.alloc_buffer((1 + 2 * (uint64_t)max_chunks(c, kPrefillRows)) * 4);
     pf_xg = gpu.alloc_buffer(A * H * 2);
     pf_ag = gpu.alloc_buffer(A * c.moe_ffn * 2);
@@ -67,13 +80,11 @@ void Qwen4Gpu::pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows) {
     if (rows < kDequantRows) {
         gpu.dispatch("q4pf_mm", (m.rows + 63) / 64, (rows + 63) / 64, 128, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out}, &p, sizeof(p));
     } else {
-        gpu.dispatch("q4pf_dq", (m.rows * m.k / 32 + 255) / 256, 1, 256, {gpu.addr(*m.w), gpu.addr(*m.sb), pf_wh.addr}, &p, sizeof(p));
-        gpu.barrier();
         // Narrow matrices (the hyper-connection down projection) fill 32-row tiles better than 128-row ones.
         if (m.rows < 512)
-            gpu.dispatch("q4pf_hmm_narrow", (m.rows + 31) / 32, (rows + 127) / 128, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
+            gpu.dispatch("q4pf_hmm_narrow", (m.rows + 31) / 32, (rows + 127) / 128, 128, {pf_wh_at.at(&m), in, out}, &p, sizeof(p));
         else
-            gpu.dispatch("q4pf_hmm", (m.rows + 127) / 128, (rows + 31) / 32, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
+            gpu.dispatch("q4pf_hmm", (m.rows + 127) / 128, (rows + 31) / 32, 128, {pf_wh_at.at(&m), in, out}, &p, sizeof(p));
     }
     gpu.barrier();
 }
@@ -91,12 +102,8 @@ void Qwen4Gpu::pf_hyper(const HyperConn &hc, uint32_t rows, bool normed) {
     gpu.barrier();
     Q4MmParams up{rows, hc.up.rows, hc.up.k, H, 0};
     const bool dev = rows >= kDequantRows;
-    if (dev) {
-        gpu.dispatch("q4pf_dq_hc", (hc.up.rows * hc.up.k / 32 + 255) / 256, 1, 256, {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), pf_wh.addr}, &up, sizeof(up));
-        gpu.barrier();
-    }
     gpu.dispatch(dev ? "q4pf_hc_up_mix_dev" : "q4pf_hc_up_mix", H / 16, (rows + 63) / 64, 128,
-                 {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), pf_wh.addr, pf_act.addr, pf_n.addr, pf_a.addr}, &up, sizeof(up));
+                 {gpu.addr(*hc.up.w), gpu.addr(*hc.up.sb), dev ? pf_wh_at.at(&hc.up) : 0, pf_act.addr, pf_n.addr, pf_a.addr}, &up, sizeof(up));
     gpu.barrier();
 }
 
@@ -172,7 +179,17 @@ void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows, const HyperConn *next) {
     gpu.barrier();
 }
 
-void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const HyperConn *next) {
+void Qwen4Gpu::pf_dequant(const Layer &L) {
+    for (const QMat *m : dense_mats(L)) {
+        if (!m->rows) continue;
+        const bool hc_up = m == &L.attn_hc.up || m == &L.mlp_hc.up;
+        Q4MmParams p{0, m->rows, m->k, hc_up ? (uint32_t)cfg.hidden : 0, 0};
+        gpu.dispatch(hc_up ? "q4pf_dq_hc" : "q4pf_dq", (m->rows * m->k / 32 + 255) / 256, 1, 256, {gpu.addr(*m->w), gpu.addr(*m->sb), pf_wh_at.at(m)}, &p,
+                     sizeof(p));
+    }
+}
+
+void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const Layer *next) {
     const Qwen4Config &c = cfg;
     const uint32_t H = (uint32_t)c.hidden, stride = L.proj_in.rows;
     if (L.ple >= 0) pf_ple(L, p0, rows);
@@ -188,6 +205,8 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const
         gpu.barrier();
         gpu.dispatch("q4pf_dn_scan", c.lin_v_heads, 4, 256,
                      {pf_proj.addr, pf_n.addr, gpu.addr(*L.ssm_a), gpu.addr(*L.dt_bias), L.ssm[in].addr, L.ssm[out].addr, pf_up.addr}, &dp, sizeof(dp));
+        // The next layer's weights dequantize beside the sequential scan, which leaves the GPU underused.
+        if (next && rows >= kDequantRows) pf_dequant(*next);
         gpu.barrier();
         gpu.dispatch("q4pf_dn_out", c.lin_v_heads, rows, 128, {pf_up.addr, pf_proj.addr, gpu.addr(*L.gnorm), pf_a.addr}, &dp, sizeof(dp));
         gpu.barrier();
@@ -199,6 +218,7 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const
                                                                           L.vcache.addr},
                      &ap, sizeof(ap));
         const bool sel = encode_indexer(L, pf_proj.addr, p0, rows);
+        if (next && rows >= kDequantRows) pf_dequant(*next);
         gpu.dispatch(sel ? "attn_prefill_sel" : "attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr, idx_sel.addr},
                      &ap, sizeof(ap));
         gpu.barrier();
@@ -208,7 +228,7 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const
     gpu.dispatch("q4pf_inject_norm", rows, 1, 256, {pf_o.addr, 0, 0, 0, pf_inj.addr, pf_st.addr, gpu.addr(*L.mlp_hc.norm), pf_n.addr}, &pp, sizeof(pp));
     gpu.barrier();
     pf_hyper(L.mlp_hc, rows, true);
-    pf_moe(L, rows, next);
+    pf_moe(L, rows, next && next->ple < 0 ? &next->attn_hc : nullptr);
 }
 
 void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
@@ -221,6 +241,7 @@ void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
         const uint32_t rows = std::min(n - done, kPrefillRows);
         for (uint32_t i = 0; i < rows; i++) ((uint32_t *)pf_tok.cpu)[i] = (uint32_t)toks[done + i];
         gpu.begin();
+        if (rows >= kDequantRows) pf_dequant(layers[0]);
         EmbedParams ep{H, 0};
         gpu.dispatch("embed_q4", (H / 8 + 255) / 256, rows, 256, {gpu.addr(*embed.w), gpu.addr(*embed.sb), pf_o.addr, pf_tok.addr}, &ep, sizeof(ep));
         gpu.barrier();
@@ -228,7 +249,7 @@ void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
         gpu.dispatch("q4pf_tile", (H + 255) / 256, rows, 256, {pf_o.addr, pf_st.addr}, &pp, sizeof(pp));
         gpu.barrier();
         for (size_t i = 0; i < layers.size(); i++)
-            pf_layer(layers[i], pos, rows, i > 0, i + 1 < layers.size() && layers[i + 1].ple < 0 ? &layers[i + 1].attn_hc : nullptr);
+            pf_layer(layers[i], pos, rows, i > 0, i + 1 < layers.size() ? &layers[i + 1] : nullptr);
         gpu.end_and_wait();
         pos += rows;
         done += rows;
