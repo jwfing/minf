@@ -18,7 +18,7 @@
 
 mINF is a focused inference engine for Apple Silicon. It runs the full model forward pass on the GPU through Metal 4 and hand-written MSL kernels. The CPU only tokenizes, samples, and schedules.
 
-mINF optimizes two model families instead of providing a general model runtime. It has no third-party runtime dependencies. The binary links only Metal, Foundation, Accelerate, and IOKit.
+mINF optimizes a few specific models (Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini) instead of providing a general model runtime. It has no third-party runtime dependencies. The binary links only Metal, Foundation, Accelerate, and IOKit.
 
 ## Why mINF
 
@@ -36,10 +36,11 @@ mINF optimizes two model families instead of providing a general model runtime. 
 | --- | --- | --- | ---: |
 | **Inkling 2 Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Q8_0 dense weights, native NVFP4 and MXFP8 experts | about 21.2 GB |
 | **Qwen3.8-27B** | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | MLX affine 4-bit weights in `model.mtw` | about 18.4 GB |
+| **Qwen4-35B-A3B** (text only) | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) | MLX affine 4-bit weights in `model.mtw` (31.3 GB file) | – |
 
 Qwen also supports the IQ3_S file from [`ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF). Add [`mlx-community/Qwen3.8-27B-MTP-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-MTP-4bit) during conversion to enable MTP speculative decoding.
 
-Inkling can use the DSpark Q8_0 draft from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) for speculative decoding (`--dspark`). See the [Inkling model guide](docs/inkling.md) and the [Qwen model guide](docs/qwen.md) for weight layouts and engine details.
+Inkling can use the DSpark Q8_0 draft from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) for speculative decoding (`--dspark`). Qwen4-35B-A3B is a mixture-of-experts model (256 experts, top 8, plus a shared expert) with 30 DeltaNet and 10 attention layers, four hyper-connection streams, PLE n-gram embeddings, and a QSA indexer that limits attention to 2048 selected tokens on long contexts. mINF runs its decode, batched prefill and indexer on the GPU. Speculative decoding, the prompt cache and vision input are not supported for Qwen4 yet. See the [Inkling model guide](docs/inkling.md) and the [Qwen model guide](docs/qwen.md) for weight layouts and engine details.
 
 ## Benchmarks
 
@@ -84,6 +85,17 @@ Both engines use MTP speculative sampling with adaptive draft lengths. mINF uses
 | | oMLX | 37.00 s | 29.0 tok/s | 72.4 s |
 
 mINF decodes Inkling one token per step. oMLX uses its MTP draft. The mINF weights contain Q8_0 dense matrices and native expert bytes, and oMLX uses BF16 dense weights with native experts. ollama is not included for Inkling.
+
+### Qwen4-35B-A3B
+
+This comparison uses a different method from the AIPerf runs above. [`bench/e2e_chat.py`](bench/e2e_chat.py) sends greedy chat requests (thinking off, 256 output tokens) to each engine's OpenAI-compatible API: a short prompt and a long prompt of 1674 tokens, 3 runs each. Both engines ran back to back in one session on December 6, 2026 on the same Mac mini. mINF runs `minf serve --cache-gb 0`, and oMLX 0.8.5 runs with `--no-cache` and plain decode (no MTP). Each cell gives the range over the runs.
+
+| Engine | Short TTFT | Short decode | Long TTFT | Long decode |
+| --- | ---: | ---: | ---: | ---: |
+| **mINF** | **0.083–0.084 s** | **96.9–102.8 tok/s** | 0.694–0.696 s | **99.2–99.4 tok/s** |
+| oMLX 0.8.5 | 0.121–0.122 s | 97.1–98.0 tok/s | **0.626–0.634 s** | 95.3–96.2 tok/s |
+
+mINF matches or beats oMLX on decode (3–4% faster on the long prompt) and has 32% lower TTFT on the short prompt. Its TTFT on the long prompt is about 10% behind oMLX. Both engines use the MLX 4-bit weights; oMLX runs BF16 activations. `minf bench -p 1674` prefills 1673 tokens at 2465 tok/s.
 
 The engines use different weight formats and chat templates, so these numbers compare speed, not output quality. See the [AIPerf method and full results](bench/aiperf.md), the [performance notes](docs/performance.md), and the [regression benchmark](bench/regression.md).
 
@@ -197,11 +209,35 @@ build/minf run \
   --dspine models/qwen3.8-27b-dspine-mtw
 ```
 
+### Qwen4-35B-A3B
+
+Download and convert the model (text only; the vision tower is dropped):
+
+```sh
+.venv/bin/hf download mlx-community/Qwen4-35B-A3B-4bit \
+  --local-dir models/qwen4-35b-a3b
+
+build/minf convert \
+  models/qwen4-35b-a3b \
+  models/qwen4-35b-a3b-mtw
+```
+
+Run a prompt. `--ctx` sets the context length (default 2048), and `--no-think` turns thinking off:
+
+```sh
+build/minf run \
+  -m models/qwen4-35b-a3b-mtw \
+  -p "Write a quicksort implementation in C++." \
+  --temp 0 \
+  --no-think \
+  --ctx 8192
+```
+
 ### Serve the OpenAI-compatible API
 
 ```sh
 build/minf serve \
-  --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw \
+  --models inkling=models/inkling-2-mini-mtw,qwen=models/qwen3.8-27b-mtw,qwen4=models/qwen4-35b-a3b-mtw \
   --port 8080
 ```
 
