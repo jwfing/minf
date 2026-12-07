@@ -10,7 +10,8 @@ using namespace qwen4_params;
 
 namespace {
 
-const uint32_t kGroupThreads = 1024, kMoeChunk = 64;
+// From kDequantRows prompt rows, a dense GEMM first dequantizes its weights to half: the device-memory matmul2d then outruns the staged tiles.
+const uint32_t kGroupThreads = 1024, kMoeChunk = 64, kDequantRows = 512;
 
 uint32_t max_chunks(const Qwen4Config &c, uint32_t rows) { return (rows * (uint32_t)c.top_k + kMoeChunk - 1) / kMoeChunk + (uint32_t)c.experts; }
 
@@ -41,6 +42,11 @@ void Qwen4Gpu::alloc_prefill(uint32_t max_proj) {
     pf_wts = gpu.alloc_buffer(A * 4);
     pf_offs = gpu.alloc_buffer((c.experts + 1) * 4);
     pf_list = gpu.alloc_buffer(A * 4);
+    uint64_t wh = 0;
+    for (const Layer &L : layers)
+        for (const QMat *m : {&L.proj_in, &L.proj_out, &L.shared_gate_up, &L.shared_gate, &L.shared_down, &L.attn_hc.down, &L.mlp_hc.down, &L.ple_kv})
+            wh = std::max(wh, (uint64_t)m->rows * m->k);
+    pf_wh = gpu.alloc_buffer(wh * 2);
     pf_chunks = gpu.alloc_buffer((1 + 2 * (uint64_t)max_chunks(c, kPrefillRows)) * 4);
     pf_xg = gpu.alloc_buffer(A * H * 2);
     pf_ag = gpu.alloc_buffer(A * c.moe_ffn * 2);
@@ -57,7 +63,13 @@ void Qwen4Gpu::pf_gemm(const QMat &m, uint64_t in, uint32_t in_stride, bool swig
 
 void Qwen4Gpu::pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows) {
     Q4MmParams p{rows, m.rows, m.k, m.k, 0};
-    gpu.dispatch("q4pf_mm", (m.rows + 63) / 64, (rows + 63) / 64, 128, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out}, &p, sizeof(p));
+    if (rows < kDequantRows) {
+        gpu.dispatch("q4pf_mm", (m.rows + 63) / 64, (rows + 63) / 64, 128, {gpu.addr(*m.w), gpu.addr(*m.sb), in, out}, &p, sizeof(p));
+    } else {
+        gpu.dispatch("q4pf_dq", (m.rows * m.k / 32 + 255) / 256, 1, 256, {gpu.addr(*m.w), gpu.addr(*m.sb), pf_wh.addr}, &p, sizeof(p));
+        gpu.barrier();
+        gpu.dispatch("q4pf_hmm", (m.rows + 127) / 128, (rows + 31) / 32, 128, {pf_wh.addr, in, out}, &p, sizeof(p));
+    }
     gpu.barrier();
 }
 

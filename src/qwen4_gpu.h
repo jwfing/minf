@@ -44,7 +44,7 @@ struct Qwen4Gpu {
     static constexpr uint32_t kPrefillRows = 2048;
     // Batched prefill buffers, one row per prompt token of a chunk.
     GpuBuf pf_tok, pf_st, pf_n, pf_up, pf_dn, pf_act, pf_inj, pf_proj, pf_y, pf_q, pf_o, pf_a, pf_ffn, pf_sg, pf_sd;
-    GpuBuf pf_logits, pf_ids, pf_wts, pf_offs, pf_list, pf_chunks, pf_xg, pf_ag, pf_part, pf_rows;
+    GpuBuf pf_logits, pf_ids, pf_wts, pf_offs, pf_list, pf_chunks, pf_xg, pf_ag, pf_part, pf_rows, pf_wh;
     uint32_t pos = 0;
 
     Qwen4Gpu(const std::string &mtw_dir, uint32_t max_ctx);

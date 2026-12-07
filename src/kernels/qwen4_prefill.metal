@@ -558,3 +558,38 @@ kernel void q4pf_dn_out(device const float *o [[buffer(0)]], device const float 
     const float v = o[i], ss = tg_sum(v * v, red, t, kDn);
     y[i] = half(v * rsqrt(ss / float(kDn) + p.eps) * gnorm[t] * sigmoid(proj[(ulong)r * p.stride + p.z_off + h * kDn + t]));
 }
+
+// Rows of MLX 4-bit W dequantized to half [n, k] for the device-memory GEMM; one thread per 32 weights.
+kernel void q4pf_dq(device const uint4 *w [[buffer(0)]], device const bfloat2 *sb [[buffer(1)]], device half *out [[buffer(2)]], constant Q4MmParams &p [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    const uint words4 = p.k / 32;
+    if (i >= p.n * words4) return;
+    const uint row = i / words4, c = i % words4;
+    const float2 s = float2(sb[row * (p.k / 64) + c / 2]);
+    const half2 sc = half2(half(s.x)), bi = half2(half(s.y));
+    device half *dst = out + (ulong)row * p.k + c * 32;
+    const uint4 q = w[i];
+    for (uint j = 0; j < 4; j++) {
+        const uint v = q[j] ^ 0x88888888u;
+        half2 h[4];
+        for (uint e = 0; e < 4; e++) h[e] = fma(as_type<half2>(((v >> (4 * e)) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+        *(device half4 *)(dst + j * 8) = half4(h[0].x, h[1].x, h[2].x, h[3].x);
+        *(device half4 *)(dst + j * 8 + 4) = half4(h[0].y, h[1].y, h[2].y, h[3].y);
+    }
+}
+
+// out[rows, n] = x W^T with x and W both half in device memory: 32 tokens by 128 weight rows per threadgroup over the whole K.
+kernel void q4pf_hmm(device half *wh [[buffer(0)]], device half *x [[buffer(1)]], device float *out [[buffer(2)]], constant Q4MmParams &p [[buffer(3)]],
+                     uint2 tg [[threadgroup_position_in_grid]]) {
+    using ext = dextents<int32_t, 2>;
+    const uint row0 = tg.x * 128, m0 = tg.y * 32;
+    tensor<device half, ext, tensor_inline> A(x, ext(p.k, p.rows), array<int, 2>{1, int(p.k)});
+    tensor<device half, ext, tensor_inline> B(wh, ext(p.k, p.n), array<int, 2>{1, int(p.k)});
+    tensor<device float, ext, tensor_inline> C(out, ext(p.n, p.rows), array<int, 2>{1, int(p.n)});
+    constexpr auto desc = matmul2d_descriptor(32, 128, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto a = A.slice(0, m0);
+    auto b = B.slice(0, row0);
+    auto c = C.slice(row0, m0);
+    op.run(a, b, c);
+}
