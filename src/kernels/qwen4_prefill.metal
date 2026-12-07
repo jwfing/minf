@@ -301,42 +301,45 @@ inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device co
     using ext = dextents<int32_t, 2>;
     const uint words4 = p.k / 32, groups = p.k / 64, hc = p.n / p.stride;
     tensor<device half, ext, tensor_inline> A(act, ext(p.k, int(m0 + M)), array<int, 2>{1, int(p.k)});
-    tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
-    tensor<device half, ext, tensor_inline> B((device half *)wh, ext(p.k, p.n), array<int, 2>{1, int(p.k)});
-    constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    auto a0 = A.slice(0, m0);
-    auto b0 = B.slice(0, c0 * hc);
-    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), metal::conditional_t<DEV, decltype(b0), decltype(W)>, float>();
-#pragma unroll
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
-        if (acc.is_valid_element(i)) acc[i] = 0;
-    const uint r = t / 2, hpart = t % 2;
-    const ulong wrow = min(r / 16, hc - 1) * p.stride + c0 + r % 16;
     half nv[M / 8][4];
     for (uint u = 0; u < M / 8; u++) {
         const uint e = t + u * 128, tok = min(m0 + e / 16, p.rows - 1);
         for (uint s = 0; s < 4; s++) nv[u][s] = normed[(ulong)tok * p.n + min(s, hc - 1) * p.stride + c0 + e % 16];
     }
-    for (uint k0 = 0; k0 < p.k; k0 += 64) {
-        auto ak = A.slice(k0, m0);
-        if (DEV) {
-            auto bk = B.slice(k0, c0 * hc);
-            op.run(ak, bk, acc);
-        } else {
+    if constexpr (DEV) {
+        tensor<device half, ext, tensor_inline> B((device half *)wh, ext(p.k, p.n), array<int, 2>{1, int(p.k)});
+        tensor<threadgroup float, ext, tensor_inline> R(res, ext(64, M), array<int, 2>{1, 64});
+        constexpr auto desc = matmul2d_descriptor(M, 64, dynamic_length_v<int>, false, true, false);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto a = A.slice(0, m0);
+        auto b = B.slice(0, c0 * hc);
+        op.run(a, b, R);
+    } else {
+        tensor<threadgroup half, ext, tensor_inline> W(ws, ext(64, 64), array<int, 2>{1, 64});
+        constexpr auto desc = matmul2d_descriptor(M, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto a0 = A.slice(0, m0);
+        auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(W), float>();
+#pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] = 0;
+        const uint r = t / 2, hpart = t % 2;
+        const ulong wrow = min(r / 16, hc - 1) * p.stride + c0 + r % 16;
+        for (uint k0 = 0; k0 < p.k; k0 += 64) {
             const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
             const float2 s = float2(sb[wrow * groups + k0 / 64]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             dq32(q, s, ws + r * 64 + hpart * 32);
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto ak = A.slice(k0, m0);
             op.run(ak, W, acc);
         }
-    }
 #pragma unroll
-    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        const auto idx = acc.get_multidimensional_index(i);
-        res[idx[1] * 64 + idx[0]] = acc[i];
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto idx = acc.get_multidimensional_index(i);
+            res[idx[1] * 64 + idx[0]] = acc[i];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint u = 0; u < M / 8; u++) {
