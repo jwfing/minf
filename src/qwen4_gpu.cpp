@@ -146,6 +146,13 @@ void Qwen4Gpu::reset() {
     }
 }
 
+void Qwen4Gpu::warmup() {
+    const int32_t t = 0;
+    prefill(&t, 1);
+    forward(t);
+    reset();
+}
+
 void Qwen4Gpu::mark_seen(int32_t token) {
     if (token < 0 || token >= cfg.vocab) MINF_FAIL("qwen4 gpu: token %d out of range", token);
     seen.cpu[token] = 1;

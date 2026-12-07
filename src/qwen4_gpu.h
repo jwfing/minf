@@ -52,6 +52,8 @@ struct Qwen4Gpu {
     const std::vector<Candidate> &forward_top(int32_t token, uint32_t k, float presence, float repetition);
     void mark_seen(int32_t token);
     void reset();
+    // Runs one prefill and one decode step so that the first request does not pay for pipeline compilation.
+    void warmup();
 
 private:
     std::vector<int32_t> greedy_out;

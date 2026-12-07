@@ -4,6 +4,7 @@
 #include "dspark_gpu.h"
 #include "dspine_gpu.h"
 #include "inkling_gpu.h"
+#include "qwen4_gpu.h"
 #include "json.h"
 #include "log.h"
 #include "qwen_gpu.h"
@@ -45,9 +46,10 @@ const uint32_t kInkDraft = 2;
 
 struct Engine {
     std::string name, dir;
-    bool inkling = false;
+    bool inkling = false, qwen4 = false;
     uint32_t ctx = 0;
     std::unique_ptr<QwenGpu> qwen;
+    std::unique_ptr<Qwen4Gpu> q4;
     std::unique_ptr<InklingGpu> ink;
     std::string dspark, dspine;
     std::unique_ptr<DsparkGpu> draft;
@@ -79,11 +81,13 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
     e.draft.reset();
     e.spine.reset();
     e.qwen.reset();
+    e.q4.reset();
     e.ink.reset();
     e.name = name, e.dir = dir, e.ctx = ctx;
     const std::string type = json_parse_file(dir + "/config.json").at("model_type").as_string();
     e.inkling = type == "inkling2_loop";
-    if (!e.inkling && type != "qwen3_5") MINF_FAIL("serve: %s: model_type %s not supported", dir.c_str(), type.c_str());
+    e.qwen4 = type == "qwen4_moe";
+    if (!e.inkling && !e.qwen4 && type != "qwen3_5") MINF_FAIL("serve: %s: model_type %s not supported", dir.c_str(), type.c_str());
     e.tok = std::make_unique<Tokenizer>(dir + "/tokenizer.json");
     e.eos = read_eos(dir);
     e.markers.clear();
@@ -94,6 +98,9 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
         e.ink = std::make_unique<InklingGpu>(dir, ctx);
         e.ink->warmup();
         if (!e.dspark.empty()) e.draft = std::make_unique<DsparkGpu>(*e.ink, e.dspark);
+    } else if (e.qwen4) {
+        e.q4 = std::make_unique<Qwen4Gpu>(dir, ctx);
+        e.q4->warmup();
     } else {
         e.qwen = std::make_unique<QwenGpu>(dir, ctx);
         e.qwen->warmup();
@@ -101,12 +108,13 @@ void load(Engine &e, const std::string &name, const std::string &dir, uint32_t c
         else if (!e.dspine.empty()) MINF_LOG("serve: dspine draft %s was converted for another Qwen model, %s uses mtp", e.dspine.c_str(), name.c_str());
     }
     MINF_LOG("serve: model %s (%s) ready in %.2f s, GPU memory %.2f GB", name.c_str(), dir.c_str(), now() - t0,
-            (e.inkling ? e.ink->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
+            (e.inkling ? e.ink->gpu.allocated() : e.qwen4 ? e.q4->gpu.allocated() : e.qwen->gpu.allocated()) / 1e9);
 }
 
-bool use_mtp(const Engine &e) { return !e.inkling && e.qwen->has_mtp && !e.spine; }
+bool use_mtp(const Engine &e) { return e.qwen && e.qwen->has_mtp && !e.spine; }
 
 uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
+    if (e.qwen4) return 0;
     auto best = e.cache.end();
     for (auto it = e.cache.begin(); it != e.cache.end(); ++it)
         if (it->toks.size() <= head.size() && (best == e.cache.end() || it->toks.size() > best->toks.size()) &&
@@ -122,7 +130,7 @@ uint32_t cache_restore(Engine &e, const std::vector<int32_t> &head) {
 }
 
 void cache_save(Engine &e, const std::vector<int32_t> &head) {
-    if (head.empty() || !e.cache_budget) return;
+    if (head.empty() || !e.cache_budget || e.qwen4) return;
     for (auto it = e.cache.begin(); it != e.cache.end();)
         if (it->toks.size() <= head.size() && std::equal(it->toks.begin(), it->toks.end(), head.begin()))
             e.cache_bytes -= it->state.size() + it->draft.size(), it = e.cache.erase(it);
@@ -388,6 +396,12 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     bool thinking = true;
     if (e.inkling) {
         text = render_inkling_chat(msgs, effort, tools);
+    } else if (e.qwen4) {
+        // Qwen4 efforts are xhigh, high, low and off; other OpenAI values map to the nearest one.
+        const std::string eff = effort.empty() || effort == "medium" ? "high" : effort == "none" ? "off" : effort == "minimal" ? "low" : effort;
+        if (eff != "xhigh" && eff != "high" && eff != "low" && eff != "off") throw std::runtime_error("reasoning_effort " + effort + " is not supported");
+        thinking = eff != "off";
+        text = render_qwen4_chat(msgs, eff, tools);
     } else {
         ChatOptions opt;
         thinking = effort != "none";
@@ -405,11 +419,11 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     if (prompt.size() + (size_t)max_tokens + 2 * kMtpDraft + 1 > e.ctx)
         throw std::runtime_error("prompt (" + std::to_string(prompt.size()) + " tokens) plus max_tokens exceeds the context " + std::to_string(e.ctx));
     SamplerParams sp;
-    sp.temperature = (float)opt_num(req, "temperature", e.inkling || thinking ? 1.0 : 0.7);
-    sp.top_p = (float)opt_num(req, "top_p", e.inkling ? 1.0 : thinking ? 0.95 : 0.8);
+    sp.temperature = (float)opt_num(req, "temperature", e.inkling || e.qwen4 || thinking ? 1.0 : 0.7);
+    sp.top_p = (float)opt_num(req, "top_p", e.inkling ? 1.0 : e.qwen4 || thinking ? 0.95 : 0.8);
     sp.top_k = (int)opt_num(req, "top_k", e.inkling ? 0 : 20);
     sp.min_p = (float)opt_num(req, "min_p", 0);
-    sp.presence_penalty = (float)opt_num(req, "presence_penalty", e.inkling || thinking ? 0 : 1.5);
+    sp.presence_penalty = (float)opt_num(req, "presence_penalty", e.inkling || e.qwen4 || thinking ? 0 : 1.5);
     sp.repetition_penalty = (float)opt_num(req, "repetition_penalty", 1);
     const double seed = opt_num(req, "seed", 0);
     if (seed < 0 || seed > 9007199254740992.0 || seed != (double)(uint64_t)seed) throw std::runtime_error("seed must be a non-negative integer");
@@ -429,7 +443,7 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
     const bool ink_greedy = greedy && sp.presence_penalty == 0 && sp.repetition_penalty == 1;
     std::vector<int32_t> spec_in;
     std::vector<std::vector<Candidate>> spec_q;
-    if (!e.inkling) e.qwen->set_draft_sampling(spec_sample ? &sp : nullptr);
+    if (e.qwen) e.qwen->set_draft_sampling(spec_sample ? &sp : nullptr);
     uint64_t mtp_rounds = 0, mtp_drafts = 0, mtp_tokens = 0;
     const double t0 = now();
     const std::vector<int32_t> head(prompt.begin(), prompt.end() - 1);
@@ -445,6 +459,9 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
         e.ink->repetition = greedy ? sp.repetition_penalty : 1.0f;
         if (cached < head.size() && e.draft) e.draft->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
         else if (cached < head.size()) e.ink->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
+    } else if (e.qwen4) {
+        e.q4->reset();
+        e.q4->prefill(head.data(), (uint32_t)head.size());
     } else {
         if (!cached) e.qwen->reset();
         if (e.spine) e.spine->prefill(head.data() + cached, (uint32_t)(head.size() - cached));
@@ -601,6 +618,21 @@ void chat(int fd, Engine &e, const Json &req, const std::map<std::string, std::s
             }
             tokid = pending.back();
             pending.pop_back();
+        } else if (e.qwen4 && greedy) {
+            if (pending.empty()) {
+                pending = e.q4->greedy(last, (uint32_t)std::min(n_out ? 16 : 1, max_tokens - n_out), sp.presence_penalty, sp.repetition_penalty);
+                std::reverse(pending.begin(), pending.end());
+            }
+            tokid = pending.back();
+            pending.pop_back();
+        } else if (e.qwen4) {
+            if (sp.top_k >= 1 && sp.top_k <= 32) {
+                tokid = sampler.sample_top(e.q4->forward_top(last, (uint32_t)sp.top_k, sp.presence_penalty, sp.repetition_penalty));
+            } else {
+                const float *l = e.q4->forward(last);
+                tokid = sampler.sample(std::vector<float>(l, l + e.q4->cfg.vocab));
+            }
+            e.q4->mark_seen(tokid);
         } else if (greedy) {
             if (pending.empty()) {
                 pending = e.qwen->greedy(last, (uint32_t)std::min(16, max_tokens - n_out), sp.presence_penalty, sp.repetition_penalty);
