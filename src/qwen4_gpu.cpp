@@ -26,10 +26,10 @@ Qwen4Gpu::Qwen4Gpu(const std::string &dir, uint32_t max_ctx_) : cfg(load_qwen4_c
     }
     if (model != "qwen4_moe" || v_heads != "grouped") MINF_FAIL("qwen4 gpu: %s is not a converted qwen4_moe model", dir.c_str());
     if (c.lin_k_dim != 128 || c.lin_v_dim != 128 || c.head_dim != 256 || c.heads != (int)kHeadsPerGroup * c.kv_heads || c.conv_kernel != 4 ||
-        c.lin_v_heads % c.lin_k_heads || c.ngram > 4 || c.ngram_heads() > 32 || c.hidden % 64 || c.moe_ffn % 64 || c.shared_ffn != c.moe_ffn || c.hc > 4 || c.hc_lowrank != 256 || c.top_k > 16 || c.experts > 256 ||
+        c.lin_v_heads % c.lin_k_heads || c.ngram > 4 || c.ngram_heads() > 32 || c.hidden % 256 || c.hidden > 4096 || c.moe_ffn % 64 || c.shared_ffn != c.moe_ffn || c.hc != 4 || c.hc_lowrank != 256 || c.top_k > 16 || c.experts > 256 ||
         max_ctx % kChunk || max_ctx == 0 || c.idx_ratio != 4 || c.idx_dim != 128 || c.idx_heads > 4 || c.rope_dims > c.idx_dim || c.idx_budget % 4 ||
         max_ctx / 4 > 32 * 1024)
-        MINF_FAIL("qwen4 gpu: unsupported dimensions (need 128-dim linear heads, 256-dim attention heads, %u q heads per kv head, conv "
+        MINF_FAIL("qwen4 gpu: unsupported dimensions (need 4 streams of a hidden size that is a multiple of 256 up to 4096, 128-dim linear heads, 256-dim attention heads, %u q heads per kv head, conv "
                   "kernel 4, equal routed and shared expert widths, 4 x 128 indexer heads over 4-token blocks, max_ctx a multiple of %u up to 131072)",
                   kHeadsPerGroup, kChunk);
     std::unordered_map<std::string, const Tensor *> by;
@@ -264,8 +264,8 @@ void Qwen4Gpu::encode_layer(Layer &L, uint32_t slot) {
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, 1, c.head_dim, {proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), q.addr, L.kcache.addr, L.vcache.addr},
                      &ap, sizeof(ap));
         gpu.barrier();
-        encode_indexer(L, proj.addr, pos, 1);
-        gpu.dispatch("attn_partial_g4_c64", c.heads / 4, (pos + kChunk) / kChunk, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr, idx_sel.addr},
+        const bool sel = encode_indexer(L, proj.addr, pos, 1);
+        gpu.dispatch(sel ? "attn_partial_g4_c64_sel" : "attn_partial_g4_c64", c.heads / 4, (pos + kChunk) / kChunk, 128, {q.addr, L.kcache.addr, L.vcache.addr, part.addr, idx_sel.addr},
                      &ap, sizeof(ap));
         gpu.barrier();
         gpu.dispatch("attn_combine_c64", c.heads, 1, c.head_dim, {part.addr, proj.addr, att.addr}, &ap, sizeof(ap));
@@ -276,7 +276,7 @@ void Qwen4Gpu::encode_layer(Layer &L, uint32_t slot) {
     encode_moe(L);
 }
 
-void Qwen4Gpu::encode_indexer(Layer &L, uint64_t in, uint32_t p0, uint32_t rows) {
+bool Qwen4Gpu::encode_indexer(Layer &L, uint64_t in, uint32_t p0, uint32_t rows) {
     const Qwen4Config &c = cfg;
     const uint32_t top = (uint32_t)(c.idx_budget / c.idx_ratio), blocks = (p0 + rows) / 4;
     IdxParams ip{rows, p0, L.proj_in.rows, (uint32_t)((2 * c.heads + 2 * c.kv_heads) * c.head_dim), (uint32_t)c.idx_heads, (uint32_t)c.idx_dim,
@@ -287,12 +287,12 @@ void Qwen4Gpu::encode_indexer(Layer &L, uint64_t in, uint32_t p0, uint32_t rows)
         gpu.dispatch("qidx_blocks", blocks - p0 / 4, 1, c.idx_dim, {L.idx_raw.addr, gpu.addr(*L.idx_k_norm), L.idx_blk.addr}, &ip, sizeof(ip));
         gpu.barrier();
     }
-    if (blocks > top) {
-        gpu.dispatch("qidx_score", (blocks + 127) / 128, rows, 128, {idx_q.addr, L.idx_blk.addr, idx_score.addr}, &ip, sizeof(ip));
-        gpu.barrier();
-    }
+    if (blocks <= top) return false;
+    gpu.dispatch("qidx_score", (blocks + 127) / 128, rows, 128, {idx_q.addr, L.idx_blk.addr, idx_score.addr}, &ip, sizeof(ip));
+    gpu.barrier();
     gpu.dispatch("qidx_select", rows, 1, 1024, {idx_score.addr, idx_sel.addr}, &ip, sizeof(ip));
     gpu.barrier();
+    return true;
 }
 
 void Qwen4Gpu::encode_step(uint32_t slot, std::vector<float> *layer_out) {

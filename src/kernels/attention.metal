@@ -140,7 +140,8 @@ kernel void attn_partial(device const float *q [[buffer(0)]], device const half 
 
 #define PARTIAL_SIG (device const float *, device const half *, device const half *, device float *, device const uint *, constant AttnParams &, uint2, uint, uint)
 template [[host_name("attn_partial")]] kernel void attn_partial<QPK, CHUNK, false> PARTIAL_SIG;
-template [[host_name("attn_partial_g4_c64")]] kernel void attn_partial<4, 64, true> PARTIAL_SIG;
+template [[host_name("attn_partial_g4_c64")]] kernel void attn_partial<4, 64, false> PARTIAL_SIG;
+template [[host_name("attn_partial_g4_c64_sel")]] kernel void attn_partial<4, 64, true> PARTIAL_SIG;
 
 // Split-K decode attention for a batch of tokens: the 6 q heads of a kv head times nb tokens form a matrix (q in grouped layout), cut into BQ-row blocks.
 template <uint BQ>

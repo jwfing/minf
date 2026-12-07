@@ -61,12 +61,14 @@ void Qwen4Gpu::pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows) {
     gpu.barrier();
 }
 
-void Qwen4Gpu::pf_hyper(const HyperConn &hc, uint32_t rows) {
+void Qwen4Gpu::pf_hyper(const HyperConn &hc, uint32_t rows, bool normed) {
     const Qwen4Config &c = cfg;
     const uint32_t H = (uint32_t)c.hidden;
     PfParams pp{rows, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, hc.down.rows, (uint32_t)c.top_k, (uint32_t)c.experts, c.eps};
-    gpu.dispatch("q4pf_hc_norm", c.hc, rows, 256, {pf_st.addr, gpu.addr(*hc.norm), pf_n.addr}, &pp, sizeof(pp));
-    gpu.barrier();
+    if (!normed) {
+        gpu.dispatch("q4pf_hc_norm", c.hc, rows, 256, {pf_st.addr, gpu.addr(*hc.norm), pf_n.addr}, &pp, sizeof(pp));
+        gpu.barrier();
+    }
     pf_mm(hc.down, pf_n.addr, pf_dn.addr, rows);
     gpu.dispatch("q4pf_hc_act", rows, 1, 256, {pf_dn.addr, pf_act.addr, pf_inj.addr}, &pp, sizeof(pp));
     gpu.barrier();
@@ -112,7 +114,7 @@ void Qwen4Gpu::pf_ple(Layer &L, uint32_t p0, uint32_t rows) {
     gpu.barrier();
 }
 
-void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows) {
+void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows, const HyperConn *next) {
     const Qwen4Config &c = cfg;
     const uint32_t H = (uint32_t)c.hidden, F = (uint32_t)c.moe_ffn, A = rows * (uint32_t)c.top_k, chunks = max_chunks(c, rows);
     PfParams pp{rows, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, 0, (uint32_t)c.top_k, (uint32_t)c.experts, c.eps};
@@ -138,15 +140,20 @@ void Qwen4Gpu::pf_moe(Layer &L, uint32_t rows) {
                  {gpu.addr(*L.experts_down.w), gpu.addr(*L.experts_down.sb), pf_offs.addr, pf_list.addr, pf_ag.addr, pf_part.addr, pf_chunks.addr}, &dn,
                  sizeof(dn));
     gpu.barrier();
-    gpu.dispatch("q4pf_moe_combine", (H + 255) / 256, rows, 256, {pf_part.addr, pf_wts.addr, pf_sd.addr, pf_sg.addr, pf_inj.addr, pf_st.addr}, &pp, sizeof(pp));
+    if (next)
+        gpu.dispatch("q4pf_combine_norm", rows, 1, 256,
+                     {pf_part.addr, pf_wts.addr, pf_sd.addr, pf_sg.addr, pf_inj.addr, pf_st.addr, gpu.addr(*next->norm), pf_n.addr}, &pp, sizeof(pp));
+    else
+        gpu.dispatch("q4pf_moe_combine", (H + 255) / 256, rows, 256, {pf_part.addr, pf_wts.addr, pf_sd.addr, pf_sg.addr, pf_inj.addr, pf_st.addr}, &pp,
+                     sizeof(pp));
     gpu.barrier();
 }
 
-void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows) {
+void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const HyperConn *next) {
     const Qwen4Config &c = cfg;
     const uint32_t H = (uint32_t)c.hidden, stride = L.proj_in.rows;
     if (L.ple >= 0) pf_ple(L, p0, rows);
-    pf_hyper(L.attn_hc, rows);
+    pf_hyper(L.attn_hc, rows, normed && L.ple < 0);
     pf_mm(L.proj_in, pf_a.addr, pf_proj.addr, rows);
     if (L.linear) {
         const uint32_t lin_c = (uint32_t)(2 * c.lin_k_heads * c.lin_k_dim + c.lin_v_heads * c.lin_v_dim), vd = (uint32_t)(c.lin_v_heads * c.lin_v_dim);
@@ -168,17 +175,17 @@ void Qwen4Gpu::pf_layer(Layer &L, uint32_t p0, uint32_t rows) {
         gpu.dispatch("attn_prep", c.heads + c.kv_heads, rows, c.head_dim, {pf_proj.addr, gpu.addr(*L.q_norm), gpu.addr(*L.k_norm), pf_q.addr, L.kcache.addr,
                                                                           L.vcache.addr},
                      &ap, sizeof(ap));
-        encode_indexer(L, pf_proj.addr, p0, rows);
-        gpu.dispatch("attn_prefill_sel", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr, idx_sel.addr},
+        const bool sel = encode_indexer(L, pf_proj.addr, p0, rows);
+        gpu.dispatch(sel ? "attn_prefill_sel" : "attn_prefill", c.heads, (rows + 15) / 16, 128, {pf_q.addr, L.kcache.addr, L.vcache.addr, pf_proj.addr, pf_y.addr, idx_sel.addr},
                      &ap, sizeof(ap));
         gpu.barrier();
         pf_gemm(L.proj_out, pf_y.addr, (uint32_t)(c.heads * c.head_dim), false, pf_o.addr, rows);
     }
     PfParams pp{rows, H, (uint32_t)c.hc, (uint32_t)c.hc_lowrank, 0, (uint32_t)c.top_k, (uint32_t)c.experts, c.eps};
-    gpu.dispatch("q4pf_inject", (H + 255) / 256, rows, 256, {pf_o.addr, pf_inj.addr, pf_st.addr}, &pp, sizeof(pp));
+    gpu.dispatch("q4pf_inject_norm", rows, 1, 256, {pf_o.addr, 0, 0, 0, pf_inj.addr, pf_st.addr, gpu.addr(*L.mlp_hc.norm), pf_n.addr}, &pp, sizeof(pp));
     gpu.barrier();
-    pf_hyper(L.mlp_hc, rows);
-    pf_moe(L, rows);
+    pf_hyper(L.mlp_hc, rows, true);
+    pf_moe(L, rows, next);
 }
 
 void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
@@ -197,7 +204,8 @@ void Qwen4Gpu::prefill(const int32_t *toks, uint32_t n) {
         PfParams pp{rows, H, (uint32_t)cfg.hc, 0, 0, 0, 0, cfg.eps};
         gpu.dispatch("q4pf_tile", (H + 255) / 256, rows, 256, {pf_o.addr, pf_st.addr}, &pp, sizeof(pp));
         gpu.barrier();
-        for (Layer &L : layers) pf_layer(L, pos, rows);
+        for (size_t i = 0; i < layers.size(); i++)
+            pf_layer(layers[i], pos, rows, i > 0, i + 1 < layers.size() && layers[i + 1].ple < 0 ? &layers[i + 1].attn_hc : nullptr);
         gpu.end_and_wait();
         pos += rows;
         done += rows;

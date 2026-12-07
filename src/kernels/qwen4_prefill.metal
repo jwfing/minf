@@ -11,6 +11,18 @@ struct PfParams {
     float eps;
 };
 
+// 32 xor8 4-bit weights times scale plus bias, as half in order: two nibbles per half2 through the 1024 + n exponent trick.
+inline void dq32(uint4 q, float2 s, threadgroup half *dst) {
+    const half2 sc = half2(half(s.x)), bi = half2(half(s.y));
+    for (uint j = 0; j < 4; j++) {
+        const uint v = q[j] ^ 0x88888888u;
+        half2 h[4];
+        for (uint e = 0; e < 4; e++) h[e] = fma(as_type<half2>(((v >> (4 * e)) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
+        *(threadgroup half4 *)(dst + j * 8) = half4(h[0].x, h[1].x, h[2].x, h[3].x);
+        *(threadgroup half4 *)(dst + j * 8 + 4) = half4(h[0].y, h[1].y, h[2].y, h[3].y);
+    }
+}
+
 kernel void q4pf_tile(device const float *emb [[buffer(0)]], device float *st [[buffer(1)]], constant PfParams &p [[buffer(2)]],
                       uint2 gid [[thread_position_in_grid]]) {
     const uint i = gid.x, r = gid.y;
@@ -40,14 +52,6 @@ kernel void q4pf_hc_act(device const float *dn [[buffer(0)]], device half *act [
     if (t < p.hc) inj[r * 4 + t] = 2.0f * sigmoid(d[p.lowrank + t] / float(p.hc));
 }
 
-kernel void q4pf_inject(device const float *y [[buffer(0)]], device const float *inj [[buffer(1)]], device float *st [[buffer(2)]],
-                        constant PfParams &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]]) {
-    const uint i = gid.x, r = gid.y;
-    if (i >= p.h) return;
-    const float v = y[(ulong)r * p.h + i];
-    for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
-}
-
 // Weighted routed expert outputs (in rank order) plus the gated shared expert, injected into every stream.
 kernel void q4pf_moe_combine(device const float *part [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
                              device const float *sg [[buffer(3)]], device const float *inj [[buffer(4)]], device float *st [[buffer(5)]],
@@ -59,6 +63,53 @@ kernel void q4pf_moe_combine(device const float *part [[buffer(0)]], device cons
     v += sigmoid(sg[r]) * sd[(ulong)r * p.h + i];
     for (uint s = 0; s < p.hc; s++) st[((ulong)r * p.hc + s) * p.h + i] += inj[r * 4 + s] * v;
 }
+
+// Inject y (COMBINE: weighted experts plus gated shared expert) into the 4 streams, then their RMS norm times nw as half; 256 threads per row.
+template <bool COMBINE>
+kernel void q4pf_add_norm(device const float *y [[buffer(0)]], device const float *wts [[buffer(1)]], device const float *sd [[buffer(2)]],
+                          device const float *sg [[buffer(3)]], device const float *inj [[buffer(4)]], device float *st [[buffer(5)]],
+                          device const float *nw [[buffer(6)]], device half *out_h [[buffer(7)]], constant PfParams &p [[buffer(8)]],
+                          uint r [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup float red[4][8];
+    const uint n = p.h / 256;
+    float x[16][4], ss[4] = {0, 0, 0, 0};
+    const float4 in = ((device const float4 *)inj)[r];
+    for (uint j = 0; j < n; j++) {
+        const uint i = t + j * 256;
+        float v;
+        if (COMBINE) {
+            v = 0;
+            for (uint k = 0; k < p.top_k; k++) v += wts[r * p.top_k + k] * y[((ulong)r * p.top_k + k) * p.h + i];
+            v += sigmoid(sg[r]) * sd[(ulong)r * p.h + i];
+        } else v = y[(ulong)r * p.h + i];
+        for (uint s = 0; s < 4; s++) {
+            const ulong o = ((ulong)r * 4 + s) * p.h + i;
+            x[j][s] = st[o] + in[s] * v;
+            st[o] = x[j][s];
+            ss[s] += x[j][s] * x[j][s];
+        }
+    }
+    for (uint s = 0; s < 4; s++) {
+        const float v = simd_sum(ss[s]);
+        if (t % 32 == 0) red[s][t / 32] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv[4];
+    for (uint s = 0; s < 4; s++) {
+        float v = 0;
+        for (uint g = 0; g < 8; g++) v += red[s][g];
+        inv[s] = rsqrt(v / float(p.h) + p.eps);
+    }
+    for (uint j = 0; j < n; j++) {
+        const uint i = t + j * 256;
+        for (uint s = 0; s < 4; s++) out_h[((ulong)r * 4 + s) * p.h + i] = half(x[j][s] * inv[s] * nw[s * p.h + i]);
+    }
+}
+
+#define ADD_NORM_SIG (device const float *, device const float *, device const float *, device const float *, device const float *, device float *, \
+                      device const float *, device half *, constant PfParams &, uint, uint)
+template [[host_name("q4pf_inject_norm")]] kernel void q4pf_add_norm<false> ADD_NORM_SIG;
+template [[host_name("q4pf_combine_norm")]] kernel void q4pf_add_norm<true> ADD_NORM_SIG;
 
 // Router logits [rows, experts] = x W^T for half x and BF16 W (exact in half), 64 experts per threadgroup.
 template <int M>
@@ -141,10 +192,7 @@ inline void q4_moe_mm(device const uint4 *w, device const bfloat2 *sb, device co
             const uint4 q = w[wrow * words4 + k0 / 32 + hpart];
             const float2 s = float2(sb[wrow * groups + k0 / 64]);
             threadgroup half *dst = ws + r * 64 + hpart * 32;
-            for (uint j = 0; j < 4; j++) {
-                const uint v = q[j] ^ 0x88888888u;
-                for (uint b = 0; b < 8; b++) dst[j * 8 + b] = half(s.x * float((v >> (4 * b)) & 15) + s.y);
-            }
+            dq32(q, s, dst);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto ak = A.slice(k0, e0);
@@ -223,10 +271,7 @@ inline void q4_mm(device const uint4 *w, device const bfloat2 *sb, device half *
         const float2 s = float2(sb[wrow * groups + k0 / 64]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup half *dst = ws + r * 64 + hpart * 32;
-        for (uint j = 0; j < 4; j++) {
-            const uint v = q[j] ^ 0x88888888u;
-            for (uint b = 0; b < 8; b++) dst[j * 8 + b] = half(s.x * float((v >> (4 * b)) & 15) + s.y);
-        }
+        dq32(q, s, dst);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto ak = A.slice(k0, m0);
         op.run(ak, W, acc);
@@ -276,10 +321,7 @@ inline void hc_up_mix(device const uint4 *w, device const bfloat2 *sb, device ha
         const float2 s = float2(sb[wrow * groups + k0 / 64]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup half *dst = ws + r * 64 + hpart * 32;
-        for (uint j = 0; j < 4; j++) {
-            const uint v = q[j] ^ 0x88888888u;
-            for (uint b = 0; b < 8; b++) dst[j * 8 + b] = half(s.x * float((v >> (4 * b)) & 15) + s.y);
-        }
+        dq32(q, s, dst);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto ak = A.slice(k0, m0);
         op.run(ak, W, acc);

@@ -68,8 +68,8 @@ private:
     void encode_ple(Layer &L, uint32_t slot);
     void encode_moe(Layer &L);
     void encode_layer(Layer &L, uint32_t slot);
-    // Indexer keys and the QSA selection rows of rows queries from p0, whose attention projections are at proj.
-    void encode_indexer(Layer &L, uint64_t proj, uint32_t p0, uint32_t rows);
+    // Indexer keys of rows queries from p0 (attention projections at proj), and their QSA selection rows when some query selects (returns true).
+    bool encode_indexer(Layer &L, uint64_t proj, uint32_t p0, uint32_t rows);
     void encode_step(uint32_t slot, std::vector<float> *layer_out);
     void encode_top(uint32_t k, float presence, float repetition);
     void prefill_steps(const int32_t *toks, uint32_t n);
@@ -77,8 +77,10 @@ private:
     void pf_gemm(const QMat &m, uint64_t in, uint32_t in_stride, bool swiglu, uint64_t out, uint32_t rows);
     // out = in (half, [rows, m.k]) times m.
     void pf_mm(const QMat &m, uint64_t in, uint64_t out, uint32_t rows);
-    void pf_hyper(const HyperConn &hc, uint32_t rows);
+    // normed: the streams' norm for hc is already in pf_n.
+    void pf_hyper(const HyperConn &hc, uint32_t rows, bool normed);
     void pf_ple(Layer &L, uint32_t p0, uint32_t rows);
-    void pf_moe(Layer &L, uint32_t rows);
-    void pf_layer(Layer &L, uint32_t p0, uint32_t rows);
+    // next: the hyper-connection that reads the streams after this layer without a PLE in between, whose norm is then fused into the last update.
+    void pf_moe(Layer &L, uint32_t rows, const HyperConn *next);
+    void pf_layer(Layer &L, uint32_t p0, uint32_t rows, bool normed, const HyperConn *next);
 };
